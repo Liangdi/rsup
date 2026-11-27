@@ -5,6 +5,7 @@
 //! says so in its documentation.
 
 pub mod config_toml;
+pub mod crate_updates;
 pub mod crates_meta;
 pub mod env;
 pub mod process;
@@ -13,6 +14,7 @@ pub mod toolchain;
 use std::path::{Path, PathBuf};
 
 pub use config_toml::{CargoConfig, Choice, RegistrySource, Written};
+pub use crate_updates::{CrateUpdate, CrateUpdates};
 pub use crates_meta::{CrateSource, InstalledCrate};
 pub use env::Dir;
 pub use toolchain::{Toolchain, ToolchainDetails, ToolchainSet, Update};

@@ -62,6 +62,38 @@ pub fn failure(message: &str) -> AnyElement {
     empty_state(IconName::TriangleAlert, "读取失败", message.to_string()).into_any_element()
 }
 
+/// How seriously a line under a toolbar is to be taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    /// Something worth knowing.
+    Muted,
+    /// Something that went wrong.
+    Danger,
+}
+
+/// A line under a toolbar: a small mark, an icon or a spinner, and a text that wraps once it is
+/// too long for the page.
+pub fn note(
+    mark: impl IntoElement,
+    tone: Tone,
+    text: impl Into<SharedString>,
+    cx: &App,
+) -> AnyElement {
+    let color = match tone {
+        Tone::Muted => cx.theme().muted_foreground,
+        Tone::Danger => cx.theme().danger,
+    };
+    h_flex()
+        .w_full()
+        .items_start()
+        .gap_2()
+        .text_sm()
+        .text_color(color)
+        .child(mark)
+        .child(div().flex_1().min_w_0().child(text.into()))
+        .into_any_element()
+}
+
 /// A page with nothing to show yet: an icon, a title and an explanation, with room for actions.
 pub fn empty_state(
     icon: IconName,
@@ -122,8 +154,8 @@ pub fn ellipsis(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-/// Content alone in the middle of the page, in the muted color.
-fn centered(content: impl IntoElement, cx: &App) -> AnyElement {
+/// Content alone in the middle of the area it is given, in the muted color.
+pub fn centered(content: impl IntoElement, cx: &App) -> AnyElement {
     h_flex()
         .size_full()
         .items_center()

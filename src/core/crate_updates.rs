@@ -1,0 +1,720 @@
+//! Which crates installed with `cargo install` have a newer version, by asking their registries.
+
+use std::{cmp::Ordering, path::Path, sync::Arc, time::Duration};
+
+use reqwest::{
+    Client, Proxy,
+    header::{ACCEPT, HeaderValue},
+};
+use semver::Version;
+use serde_json::Value;
+use tokio::{sync::Semaphore, task::JoinSet};
+use url::Url;
+
+use super::{InstalledCrate, config_toml, crates_meta::CrateSource, process::Invocation};
+
+/// The sparse index of crates.io itself, asked about crates.io crates unless the configuration
+/// puts another one in its place.
+const CRATES_IO_INDEX: &str = "https://index.crates.io/";
+
+/// How long one request to a registry may take.
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How many registries are asked at once, so that a long list of crates is not a burst.
+const AT_ONCE: usize = 8;
+
+/// A crate with a newer version in the registry it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrateUpdate {
+    pub name: String,
+    /// The version that was installed when the registry was asked.
+    pub installed: String,
+    /// The version an update installs.
+    pub latest: String,
+}
+
+/// What asking the registries found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CrateUpdates {
+    /// The crates with a newer version, in the order they are installed.
+    pub updates: Vec<CrateUpdate>,
+    /// How many crates were asked about.
+    pub checked: usize,
+    /// How many crates were passed over because they did not come from a registry.
+    pub skipped: usize,
+    /// The crates that could not be asked about, each with the reason.
+    pub failed: Vec<(String, String)>,
+}
+
+/// Where a crate comes from, as far as asking about it and updating it goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin {
+    /// The registry keeps the crate at `index`, an address of its sparse index, and
+    /// `cargo install --registry` has to name it `name` when it is not crates.io.
+    Registry { index: Url, name: Option<String> },
+    /// Not from a registry, so there is nothing to ask.
+    Elsewhere,
+}
+
+/// Where `krate` can be asked about, and why it cannot when it cannot.
+///
+/// A crate that came from crates.io is asked at the index standing in for it, so that the answer
+/// comes from where an update would.
+pub fn origin(krate: &InstalledCrate, config: Option<&toml::Table>) -> Result<Origin, String> {
+    let CrateSource::Registry(source) = &krate.source else {
+        return Ok(Origin::Elsewhere);
+    };
+    let (index, name) = if krate.source.is_crates_io() {
+        let index = config
+            .and_then(config_toml::crates_io_index)
+            .unwrap_or_else(|| CRATES_IO_INDEX.to_string());
+        (index, None)
+    } else {
+        // Another registry is updated in place only under its name, and the configuration is
+        // what says whether its index can be asked. Installing from anywhere else would leave
+        // the old entry beside the new one in the install record.
+        let Some((name, index)) =
+            config.and_then(|config| config_toml::registry_at(config, source))
+        else {
+            return Err("Cargo 配置里没有定义它所在的 registry，无法从原处更新".into());
+        };
+        let Some(address) = index.strip_prefix("sparse+") else {
+            return Err("它所在的 registry 用的不是稀疏索引（sparse），无法查询".into());
+        };
+        (address.to_string(), Some(name.to_string()))
+    };
+    let Some(path) = index_path(&krate.name) else {
+        return Err(format!("包名 {} 无法在 registry 里查找", krate.name));
+    };
+    Ok(Origin::Registry {
+        index: crate_url(&index, &path)?,
+        name,
+    })
+}
+
+/// Asks the registries which of `crates` have a newer version.
+///
+/// Talks to the registries' sparse indexes over HTTP, through the proxy cargo would use. A crate
+/// that did not come from a registry is passed over, and one that cannot be asked about is
+/// reported. Fails only when no request can be made at all.
+pub fn check(
+    crates: &[InstalledCrate],
+    config: Option<&toml::Table>,
+) -> Result<CrateUpdates, String> {
+    let mut found = CrateUpdates::default();
+    let mut asked = Vec::new();
+    for krate in crates {
+        match origin(krate, config) {
+            Ok(Origin::Registry { index, name: _ }) => asked.push((krate, index)),
+            Ok(Origin::Elsewhere) => found.skipped += 1,
+            Err(reason) => found.failed.push((krate.name.clone(), reason)),
+        }
+    }
+    found.checked = asked.len();
+    if asked.is_empty() {
+        return Ok(found);
+    }
+
+    let mut builder = Client::builder()
+        .timeout(TIMEOUT)
+        .user_agent(concat!("rsup/", env!("CARGO_PKG_VERSION")));
+    if let Some(proxy) = proxy(config) {
+        let parsed =
+            Proxy::all(&proxy).map_err(|error| format!("HTTP 代理 {proxy} 无法使用：{error}"))?;
+        builder = builder.proxy(parsed);
+    }
+    let client = builder
+        .build()
+        .map_err(|error| format!("无法发起网络请求：{error}"))?;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("无法发起网络请求：{error}"))?;
+    let answers = runtime.block_on(ask(&client, &asked));
+    for ((krate, _), answer) in asked.iter().zip(answers) {
+        match answer {
+            Ok(Some(latest)) => found.updates.push(CrateUpdate {
+                name: krate.name.clone(),
+                installed: krate.version.clone(),
+                latest,
+            }),
+            Ok(None) => {}
+            Err(reason) => found.failed.push((krate.name.clone(), reason)),
+        }
+    }
+    Ok(found)
+}
+
+/// The command that brings `krate` up to `version`.
+///
+/// It runs like [`super::crates_meta::uninstall`] does: the toolchain's own `cargo`, in the Cargo
+/// home. It installs from the registry the crate came from, and asks for what the original
+/// install asked for, so that the new version takes the old one's place.
+pub fn update(
+    cargo: &Path,
+    cargo_home: &Path,
+    krate: &InstalledCrate,
+    version: &str,
+    config: Option<&toml::Table>,
+    host: Option<&str>,
+) -> Result<Invocation, String> {
+    let Origin::Registry { name, .. } = origin(krate, config)? else {
+        return Err(format!("{} 不是从 registry 安装的，无法更新", krate.name));
+    };
+    let options = &krate.options;
+    let mut args = vec![
+        "install".to_string(),
+        krate.name.clone(),
+        "--version".to_string(),
+        version.to_string(),
+    ];
+    if let Some(name) = name {
+        args.extend(["--registry".to_string(), name]);
+    }
+    if options.all_features {
+        args.push("--all-features".to_string());
+    }
+    if options.no_default_features {
+        args.push("--no-default-features".to_string());
+    }
+    if !options.features.is_empty() {
+        args.extend(["--features".to_string(), options.features.join(" ")]);
+    }
+    // `release` and the host are what an install falls back to.
+    if let Some(profile) = options
+        .profile
+        .as_deref()
+        .filter(|profile| *profile != "release")
+    {
+        args.extend(["--profile".to_string(), profile.to_string()]);
+    }
+    if let Some(target) = options
+        .target
+        .as_deref()
+        .filter(|target| *target != host.unwrap_or(""))
+    {
+        args.extend(["--target".to_string(), target.to_string()]);
+    }
+    Ok(Invocation {
+        program: cargo.to_path_buf(),
+        args,
+        directory: Some(cargo_home.to_path_buf()),
+    })
+}
+
+/// The proxy to go through, as cargo picks one: `CARGO_HTTP_PROXY`, otherwise `[http] proxy` in
+/// the configuration. `None` leaves it to reqwest, which reads the environment's own proxy
+/// variables, and failing those the system's proxy settings.
+fn proxy(config: Option<&toml::Table>) -> Option<String> {
+    if let Some(proxy) = std::env::var_os("CARGO_HTTP_PROXY") {
+        return Some(proxy.to_string_lossy().into_owned());
+    }
+    config?
+        .get("http")
+        .and_then(toml::Value::as_table)
+        .and_then(|http| http.get("proxy"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_string)
+}
+
+/// Where the index keeps crate `name`: its path under the index's address; `None` for a name that
+/// is not plain ASCII, which no registry has.
+///
+/// The registry lays its crates out to keep any one directory small.
+pub fn index_path(name: &str) -> Option<String> {
+    if name.is_empty() || !name.is_ascii() {
+        return None;
+    }
+    let name = name.to_ascii_lowercase();
+    Some(match name.len() {
+        1 => format!("1/{name}"),
+        2 => format!("2/{name}"),
+        3 => format!("3/{}/{}", &name[..1], name),
+        _ => format!("{}/{}/{name}", &name[..2], &name[2..4]),
+    })
+}
+
+/// An index is a directory, so the crate's file sits under it wherever the address ends.
+fn crate_url(index: &str, path: &str) -> Result<Url, String> {
+    let index = format!("{}/", index.trim_end_matches('/'));
+    Url::parse(&format!("{index}{path}")).map_err(|_| format!("registry 地址无效：{index}"))
+}
+
+/// One version of a crate as its index lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    pub version: Version,
+    pub yanked: bool,
+}
+
+/// Reads an index file: one JSON object per version, in no particular order.
+pub fn parse_index(index: &str) -> Vec<Release> {
+    index
+        .lines()
+        .filter_map(|line| {
+            let entry: Value = serde_json::from_str(line).ok()?;
+            Some(Release {
+                version: Version::parse(entry.get("vers")?.as_str()?).ok()?,
+                yanked: entry
+                    .get("yanked")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+/// The version to update an installation of `installed` to: the newest release that is newer
+/// than it and not yanked; `None` when it is already the newest.
+///
+/// A pre-release is passed over unless the installed version is itself a pre-release: then only a
+/// pre-release of the same major.minor.patch counts, so that following a beta stays a choice.
+pub fn latest<'a>(releases: &'a [Release], installed: &Version) -> Option<&'a Version> {
+    releases
+        .iter()
+        .filter(|release| !release.yanked && replaces(&release.version, installed))
+        .map(|release| &release.version)
+        .max()
+}
+
+/// Whether `version` should take the place of `installed`.
+///
+/// Versions that differ only in build metadata have the same precedence, so neither replaces the
+/// other.
+fn replaces(version: &Version, installed: &Version) -> bool {
+    version.cmp_precedence(installed) == Ordering::Greater
+        && (version.pre.is_empty()
+            || (!installed.pre.is_empty()
+                && (version.major, version.minor, version.patch)
+                    == (installed.major, installed.minor, installed.patch)))
+}
+
+/// Asks every index, at most [`AT_ONCE`] at a time, and answers in the order asked.
+async fn ask(
+    client: &Client,
+    crates: &[(&InstalledCrate, Url)],
+) -> Vec<Result<Option<String>, String>> {
+    let at_once = Arc::new(Semaphore::new(AT_ONCE));
+    let mut tasks = JoinSet::new();
+    for (position, (krate, index)) in crates.iter().enumerate() {
+        // Waiting for a permit is what holds the queue back; the permit leaves with the request.
+        let permit = at_once.clone().acquire_owned().await;
+        let (client, index) = (client.clone(), index.clone());
+        let installed = krate.version.clone();
+        tasks.spawn(async move {
+            let _permit = permit;
+            (position, newest(&client, index, &installed).await)
+        });
+    }
+
+    let mut answers: Vec<Option<Result<Option<String>, String>>> =
+        (0..crates.len()).map(|_| None).collect();
+    while let Some(answer) = tasks.join_next().await {
+        if let Ok((position, answer)) = answer {
+            answers[position] = Some(answer);
+        }
+    }
+    answers
+        .into_iter()
+        .map(|answer| answer.unwrap_or_else(|| Err("没有收到 registry 的回答".into())))
+        .collect()
+}
+
+/// The newest version of the crate at `index`, unless `installed` already is it.
+async fn newest(client: &Client, index: Url, installed: &str) -> Result<Option<String>, String> {
+    // Cargo asks for the one-object-per-line form of the index; a registry may answer in a
+    // denser one to a client that does not.
+    let response = client
+        .get(index)
+        .header(ACCEPT, HeaderValue::from_static("text/json"))
+        .send()
+        .await
+        .map_err(describe)?;
+    let status = response.status();
+    let index = response.text().await.map_err(describe)?;
+    if !status.is_success() {
+        return Err(match status.as_u16() {
+            404 => "registry 里没有这个包".into(),
+            401 | 403 => "registry 要求登录".into(),
+            _ => format!("registry 回复 {status}"),
+        });
+    }
+    let installed = Version::parse(installed)
+        .map_err(|_| format!("已安装的版本号 {installed} 不是合法的语义化版本"))?;
+    Ok(latest(&parse_index(&index), &installed).map(ToString::to_string))
+}
+
+/// Why a request to a registry came to nothing, leaving out the address it went to: the crate
+/// is named beside the reason.
+fn describe(error: reqwest::Error) -> String {
+    if error.is_timeout() {
+        "请求超时".to_string()
+    } else {
+        error.without_url().to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::crates_meta::InstallOptions;
+    use super::*;
+
+    fn versions(list: &str) -> Vec<Release> {
+        list.split_whitespace()
+            .map(|version| Release {
+                version: Version::parse(version.trim_end_matches('*')).unwrap(),
+                yanked: version.ends_with('*'),
+            })
+            .collect()
+    }
+
+    fn release(version: &str, yanked: bool) -> Release {
+        Release {
+            version: Version::parse(version).unwrap(),
+            yanked,
+        }
+    }
+
+    fn crate_(name: &str, version: &str, source: &str) -> InstalledCrate {
+        let mut crates = super::super::crates_meta::parse(&format!(
+            r#"{{"installs": {{"{name} {version} ({source})": {{"bins": ["{name}"]}}}}}}"#
+        ))
+        .unwrap();
+        crates.remove(0)
+    }
+
+    fn version(version: &str) -> Version {
+        Version::parse(version).unwrap()
+    }
+
+    #[test]
+    fn a_crate_is_found_at_the_path_its_registry_files_it_under() {
+        let cases = [
+            ("a", "1/a"),
+            ("ab", "2/ab"),
+            ("abc", "3/a/abc"),
+            ("abcd", "ab/cd/abcd"),
+            ("clap", "cl/ap/clap"),
+            ("ripgrep", "ri/pg/ripgrep"),
+            ("cargo-expand", "ca/rg/cargo-expand"),
+            ("RipGrep", "ri/pg/ripgrep"),
+        ];
+        for (name, path) in cases {
+            assert_eq!(index_path(name).as_deref(), Some(path), "{name}");
+        }
+        assert_eq!(index_path(""), None);
+        assert_eq!(index_path("工具"), None);
+    }
+
+    #[test]
+    fn an_index_file_yields_its_releases_and_skips_what_it_cannot_read() {
+        let index = "\
+{\"name\":\"tool\",\"vers\":\"1.1.0\",\"deps\":[],\"cksum\":\"…\",\"features\":{},\"yanked\":false,\"links\":null,\"v\":1,\"features2\":{}}\n\
+{\"name\":\"tool\",\"vers\":\"1.0.0\",\"deps\":[],\"cksum\":\"…\",\"features\":{},\"yanked\":true,\"links\":null,\"v\":1}\n\
+{\"name\":\"tool\",\"vers\":\"2.0.0-beta.1\",\"deps\":[],\"cksum\":\"…\",\"features\":{},\"yanked\":false,\"links\":null}\n\
+{\"name\":\"tool\",\"vers\":\"not a version\",\"yanked\":false}\n\
+not json\n\
+\n";
+
+        assert_eq!(
+            parse_index(index),
+            vec![
+                release("1.1.0", false),
+                release("1.0.0", true),
+                release("2.0.0-beta.1", false),
+            ]
+        );
+        assert_eq!(parse_index(""), Vec::<Release>::new());
+        // The dense form a registry may answer in is not one object per line.
+        assert_eq!(
+            parse_index(r#"{"v":2,"vers":[["1.0.0"]]}"#),
+            Vec::<Release>::new()
+        );
+    }
+
+    #[test]
+    fn the_update_goes_to_the_newest_release_that_is_newer_and_not_yanked() {
+        let cases: [(&str, &str, Option<&str>); 10] = [
+            // The index is not sorted, as registries append versions as they are published.
+            ("1.0.0", "1.1.0 1.0.1 1.0.0", Some("1.1.0")),
+            ("1.0.0", "1.0.0 1.0.1 1.1.0*", Some("1.0.1")),
+            ("1.0.0", "1.0.0", None),
+            ("1.0.0", "", None),
+            // A pre-release is not pushed onto a stable installation.
+            ("1.0.0", "1.0.0 1.1.0-beta.1", None),
+            // … but a newer pre-release of the one installed is.
+            (
+                "1.1.0-beta.1",
+                "1.0.0 1.1.0-beta.1 1.1.0-beta.2",
+                Some("1.1.0-beta.2"),
+            ),
+            // A pre-release of another version is not.
+            ("1.1.0-beta.1", "1.1.0-beta.1 1.2.0-alpha.1", None),
+            // The release that supersedes the pre-release installed is.
+            ("1.1.0-beta.1", "1.1.0-beta.1 1.1.0", Some("1.1.0")),
+            // Build metadata does not make a version newer.
+            ("1.0.0+build.1", "1.0.0+build.2", None),
+            // A backported release of an older series is older.
+            ("2.20.5", "2.20.5 1.5.6", None),
+        ];
+        for (installed, index, expected) in cases {
+            assert_eq!(
+                latest(&versions(index), &version(installed)).map(ToString::to_string),
+                expected.map(str::to_string),
+                "installed {installed}, index {index}"
+            );
+        }
+    }
+
+    fn config(text: &str) -> toml::Table {
+        text.parse().unwrap()
+    }
+
+    const MIRRORED: &str = "[source.crates-io]\nreplace-with = 'aliyun'\n[source.aliyun]\nregistry = \"sparse+https://mirrors.aliyun.com/crates.io-index\"\n\
+[registries.rsproxy-sparse]\nindex = \"sparse+https://rsproxy.cn/index/\"\n";
+
+    #[test]
+    fn a_crate_from_crates_io_is_asked_at_whichever_index_stands_in_for_it() {
+        let git_form = crate_(
+            "cargo-edit",
+            "0.13.14",
+            "registry+https://github.com/rust-lang/crates.io-index",
+        );
+        let sparse_form = crate_("just", "1.59.0", "sparse+https://index.crates.io/");
+
+        let mirrored = Origin::Registry {
+            index: Url::parse("https://mirrors.aliyun.com/crates.io-index/ca/rg/cargo-edit")
+                .unwrap(),
+            name: None,
+        };
+        // The index is joined onto as a directory, whether or not its address ends in a slash.
+        assert_eq!(origin(&git_form, Some(&config(MIRRORED))), Ok(mirrored));
+        assert_eq!(
+            origin(&sparse_form, Some(&config(MIRRORED))).unwrap(),
+            Origin::Registry {
+                index: Url::parse("https://mirrors.aliyun.com/crates.io-index/ju/st/just").unwrap(),
+                name: None,
+            }
+        );
+
+        let own = Origin::Registry {
+            index: Url::parse("https://index.crates.io/ca/rg/cargo-edit").unwrap(),
+            name: None,
+        };
+        assert_eq!(origin(&git_form, None), Ok(own.clone()));
+        let unused =
+            "[source.aliyun]\nregistry = \"sparse+https://mirrors.aliyun.com/crates.io-index/\"\n";
+        assert_eq!(origin(&git_form, Some(&config(unused))), Ok(own.clone()));
+        let git_index = "[source.crates-io]\nreplace-with = 'tuna'\n[source.tuna]\ngit = \"https://mirrors.tuna.tsinghua.edu.cn/git/crates.io-index.git\"\n";
+        assert_eq!(origin(&git_form, Some(&config(git_index))), Ok(own));
+    }
+
+    #[test]
+    fn a_crate_from_another_registry_is_asked_there_once_the_configuration_names_it() {
+        let krate = crate_("starship", "1.24.2", "sparse+https://rsproxy.cn/index/");
+
+        assert_eq!(
+            origin(&krate, Some(&config(MIRRORED))),
+            Ok(Origin::Registry {
+                index: Url::parse("https://rsproxy.cn/index/st/ar/starship").unwrap(),
+                name: Some("rsproxy-sparse".into()),
+            })
+        );
+        assert_eq!(
+            origin(&krate, None).unwrap_err(),
+            "Cargo 配置里没有定义它所在的 registry，无法从原处更新"
+        );
+
+        // A registry with a git index is named in the configuration, and still cannot be asked.
+        let git = crate_("tool", "1.0.0", "registry+https://git.example.com/index");
+        let company = "[registries.company]\nindex = \"https://git.example.com/index\"\n";
+        assert_eq!(
+            origin(&git, Some(&config(company))).unwrap_err(),
+            "它所在的 registry 用的不是稀疏索引（sparse），无法查询"
+        );
+        assert_eq!(
+            origin(&git, None).unwrap_err(),
+            "Cargo 配置里没有定义它所在的 registry，无法从原处更新"
+        );
+    }
+
+    #[test]
+    fn a_crate_that_did_not_come_from_a_registry_has_nothing_to_be_asked() {
+        let config = config(MIRRORED);
+        for source in [
+            "git+https://github.com/BurntSushi/ripgrep?branch=master#86f95c9daa",
+            "path+file:///Users/demo/work/site",
+            "some+thing",
+        ] {
+            assert_eq!(
+                origin(&crate_("tool", "1.0.0", source), Some(&config)),
+                Ok(Origin::Elsewhere),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn updating_installs_the_new_version_as_the_old_one_was_installed() {
+        let cargo = Path::new("/toolchain/bin/cargo");
+        let home = Path::new("/srv/cargo");
+        let host = Some("aarch64-apple-darwin");
+        let plain = crate_(
+            "just",
+            "1.59.0",
+            "registry+https://github.com/rust-lang/crates.io-index",
+        );
+        let command = |krate: &InstalledCrate, version: &str| {
+            update(cargo, home, krate, version, None, host).unwrap()
+        };
+
+        assert_eq!(
+            command(&plain, "1.60.0"),
+            Invocation::new(
+                "/toolchain/bin/cargo",
+                &["install", "just", "--version", "1.60.0"]
+            )
+            .in_directory("/srv/cargo")
+        );
+    }
+
+    #[test]
+    fn updating_keeps_the_registry_the_features_the_profile_and_the_target_of_the_install() {
+        let host = Some("aarch64-apple-darwin");
+        let mut krate = crate_("starship", "1.24.2", "sparse+https://rsproxy.cn/index/");
+        krate.options = InstallOptions {
+            features: vec!["serde/derive".into(), "color".into()],
+            all_features: false,
+            no_default_features: true,
+            profile: Some("dev".into()),
+            target: Some("x86_64-unknown-linux-gnu".into()),
+        };
+
+        let updated = update(
+            Path::new("/toolchain/bin/cargo"),
+            Path::new("/srv/cargo"),
+            &krate,
+            "1.25.0",
+            Some(&config(MIRRORED)),
+            Some("aarch64-apple-darwin"),
+        )
+        .unwrap();
+
+        assert_eq!(updated.directory.as_deref(), Some(Path::new("/srv/cargo")));
+        assert_eq!(
+            updated.args,
+            [
+                "install",
+                "starship",
+                "--version",
+                "1.25.0",
+                "--registry",
+                "rsproxy-sparse",
+                "--no-default-features",
+                "--features",
+                "serde/derive color",
+                "--profile",
+                "dev",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+            ]
+        );
+
+        // The defaults are left to cargo: the release profile, and the target when it is the host.
+        krate.options = InstallOptions {
+            profile: Some("release".into()),
+            target: Some("aarch64-apple-darwin".into()),
+            ..Default::default()
+        };
+        let args = update(
+            Path::new("/cargo"),
+            Path::new("/srv/cargo"),
+            &krate,
+            "1.25.0",
+            Some(&config(MIRRORED)),
+            host,
+        )
+        .unwrap()
+        .args;
+        assert_eq!(
+            args,
+            [
+                "install",
+                "starship",
+                "--version",
+                "1.25.0",
+                "--registry",
+                "rsproxy-sparse"
+            ]
+        );
+        // Without a registry to name, the update is refused rather than installed from elsewhere.
+        assert_eq!(
+            update(
+                Path::new("/cargo"),
+                Path::new("/srv/cargo"),
+                &krate,
+                "1.25.0",
+                None,
+                host
+            )
+            .unwrap_err(),
+            "Cargo 配置里没有定义它所在的 registry，无法从原处更新"
+        );
+    }
+
+    #[test]
+    fn a_crate_without_a_registry_is_not_updated() {
+        let krate = crate_(
+            "site-gen",
+            "0.4.0",
+            "git+https://github.com/example/site-gen",
+        );
+
+        assert_eq!(
+            update(
+                Path::new("/cargo"),
+                Path::new("/srv/cargo"),
+                &krate,
+                "0.5.0",
+                None,
+                None
+            )
+            .unwrap_err(),
+            "site-gen 不是从 registry 安装的，无法更新"
+        );
+    }
+
+    /// Asks the registries over the network: `cargo test -- --ignored`.
+    #[test]
+    #[ignore = "asks the registries over the network"]
+    fn the_registries_are_asked_for_real() {
+        let crates = super::super::crates_meta::parse(
+            r#"{"installs": {
+                "ripgrep 14.1.0 (sparse+https://index.crates.io/)": {"bins": ["rg"]},
+                "rsup-no-such-crate-9d1f 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)": {"bins": ["x"]}
+            }}"#,
+        )
+        .unwrap();
+        let aliyun = "[source.crates-io]\nreplace-with = 'aliyun'\n[source.aliyun]\nregistry = \"sparse+https://mirrors.aliyun.com/crates.io-index/\"\n";
+
+        let found = check(&crates, Some(&config(aliyun))).unwrap();
+
+        assert_eq!(found.checked, 2);
+        assert_eq!(found.skipped, 0);
+        assert_eq!(
+            found.updates,
+            [CrateUpdate {
+                name: "ripgrep".into(),
+                installed: "14.1.0".into(),
+                latest: found.updates[0].latest.clone(),
+            }]
+        );
+        assert!(
+            Version::parse(&found.updates[0].latest).unwrap() > Version::parse("14.1.0").unwrap()
+        );
+        assert_eq!(found.failed.len(), 1);
+        assert_eq!(found.failed[0].0, "rsup-no-such-crate-9d1f");
+        assert_eq!(found.failed[0].1, "registry 里没有这个包");
+    }
+}

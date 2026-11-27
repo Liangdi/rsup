@@ -21,7 +21,7 @@ use gpui_kit::{
 
 use super::{
     state::{Loadable, RustState},
-    widgets::{self, ellipsis, page, page_body},
+    widgets::{self, Tone, ellipsis, page, page_body},
 };
 use crate::core::{Toolchain, ToolchainDetails, Update};
 
@@ -171,7 +171,7 @@ impl ToolchainsPage {
         toolchain: &Toolchain,
         details: Option<&Loadable<ToolchainDetails>>,
         busy: bool,
-        update: Option<&str>,
+        update: Updating<'_>,
         cx: &App,
     ) -> impl IntoElement {
         let expanded = self.expanded.contains(&toolchain.name);
@@ -293,6 +293,8 @@ impl Render for ToolchainsPage {
             .filter(|update| update.version.is_some())
             .count();
 
+        // The toolchain or crate the job is working on, if any.
+        let target = state.job().and_then(|job| job.target());
         let list: Vec<AnyElement> = match self.toolchains(cx) {
             Ok(toolchains) => {
                 let view = cx.entity();
@@ -300,7 +302,12 @@ impl Render for ToolchainsPage {
                     .iter()
                     .map(|toolchain| {
                         let details = state.details.get(&toolchain.name);
-                        let update = state.update_for(&toolchain.name);
+                        let update = match (state.update_for(&toolchain.name), target) {
+                            // While it is being updated, there is nothing left to offer.
+                            (_, Some(target)) if target == toolchain.name => Updating::Running,
+                            (Some(version), _) => Updating::Available(version),
+                            (None, _) => Updating::Current,
+                        };
                         self.render_toolchain(view.clone(), toolchain, details, busy, update, cx)
                             .into_any_element()
                     })
@@ -316,18 +323,30 @@ impl Render for ToolchainsPage {
                     .gap_3()
                     .child(self.render_toolbar(outdated, busy, cx))
                     .children(updates_note(updates, cx))
-                    .children(self.rejected.as_deref().map(|message| refused(message, cx)))
+                    .when_some(self.rejected.as_deref(), |this, message| {
+                        this.child(refused(message, cx))
+                    })
                     .children(list),
             )
             .into_any_element()
     }
 }
 
+/// What a toolchain's row says about bringing it up to date.
+enum Updating<'a> {
+    /// Nothing to offer: the last check found it current, or never looked.
+    Current,
+    /// The version an update would bring.
+    Available(&'a str),
+    /// Being updated right now.
+    Running,
+}
+
 /// What can be done to an installed toolchain from its row.
 fn actions(
     toolchain: &Toolchain,
     busy: bool,
-    update: Option<&str>,
+    update: Updating<'_>,
     view: Entity<ToolchainsPage>,
 ) -> impl IntoElement {
     // As wide as the two buttons it can hold, so that every version sits in the same column.
@@ -351,17 +370,29 @@ fn actions(
                 }),
         );
     }
-    if let Some(version) = update {
-        let target = toolchain.name.clone();
-        row = row.child(
-            Button::new(format!("update/{}", toolchain.name))
-                .small()
-                .outline()
-                .label("更新")
-                .tooltip(format!("更新到 {version}"))
-                .disabled(busy)
-                .on_click(move |_, _, cx| view.update(cx, |this, cx| this.update(&target, cx))),
-        );
+    match update {
+        Updating::Running => {
+            row = row.child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(Spinner::new().xsmall())
+                    .child(Tag::info().small().child("更新中")),
+            )
+        }
+        Updating::Available(version) => {
+            let target = toolchain.name.clone();
+            row = row.child(
+                Button::new(format!("update/{}", toolchain.name))
+                    .small()
+                    .outline()
+                    .label("更新")
+                    .tooltip(format!("更新到 {version}"))
+                    .disabled(busy)
+                    .on_click(move |_, _, cx| view.update(cx, |this, cx| this.update(&target, cx))),
+            );
+        }
+        Updating::Current => {}
     }
     row
 }
@@ -385,28 +416,22 @@ fn updates_note(updates: &[Update], cx: &App) -> Option<AnyElement> {
     } else {
         format!("上次检查发现可更新：{}", newer.join("，"))
     };
-    Some(
-        h_flex()
-            .items_start()
-            .gap_2()
-            .text_sm()
-            .text_color(cx.theme().muted_foreground)
-            .child(Icon::new(IconName::Info).small())
-            // It names every outdated toolchain, so it wraps instead of running off the page.
-            .child(div().flex_1().min_w_0().child(text))
-            .into_any_element(),
-    )
+    Some(widgets::note(
+        Icon::new(IconName::Info).small(),
+        Tone::Muted,
+        text,
+        cx,
+    ))
 }
 
 /// Why the name typed cannot be installed.
 fn refused(message: &str, cx: &App) -> impl IntoElement {
-    h_flex()
-        .items_start()
-        .gap_2()
-        .text_sm()
-        .text_color(cx.theme().danger)
-        .child(Icon::new(IconName::CircleAlert).small())
-        .child(message.to_string())
+    widgets::note(
+        Icon::new(IconName::CircleAlert).small(),
+        Tone::Danger,
+        message,
+        cx,
+    )
 }
 
 fn details_block(toolchain: &Toolchain, details: &ToolchainDetails, cx: &App) -> AnyElement {

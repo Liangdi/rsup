@@ -1,11 +1,19 @@
 //! The shared state every page reads: the installation as last seen, and the work in flight.
 
-use std::{collections::HashMap, io, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    io,
+    path::PathBuf,
+    process::ExitStatus,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use gpui_kit::{Context, EventEmitter};
+use gpui_kit::{AsyncApp, Context, EventEmitter, WeakEntity};
 
 use crate::core::{
-    self, Choice, Snapshot, ToolchainDetails, Update, config_toml, toolchain::CHECK_SUCCESS_CODES,
+    self, Choice, CrateUpdate, CrateUpdates, InstalledCrate, Snapshot, ToolchainDetails, Update,
+    config_toml, crate_updates, process::Invocation, toolchain::CHECK_SUCCESS_CODES,
 };
 
 /// How often the output of a running command is read out.
@@ -52,8 +60,39 @@ pub enum Outcome {
     Cancelled(String),
 }
 
+/// One line of the terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogLine {
+    /// A command starting, saying what it is about: `更新工具链 stable`.
+    Heading(String),
+    /// A line a command wrote.
+    Output(String),
+    /// A command ending, and how long it took.
+    Ended(End),
+}
+
+/// How a command ended, and how long it took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    Done(Duration),
+    Failed(Duration),
+    Cancelled(Duration),
+}
+
+impl End {
+    /// What the terminal says about it: `完成，用时 00:12`.
+    pub fn label(self) -> String {
+        let (how, took) = match self {
+            Self::Done(took) => ("完成", took),
+            Self::Failed(took) => ("失败", took),
+            Self::Cancelled(took) => ("已取消", took),
+        };
+        format!("{how}，用时 {}", format_elapsed(took))
+    }
+}
+
 /// What the rest of the window reacts to.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// A command that changes the installation has ended.
     JobEnded(Outcome),
@@ -61,7 +100,7 @@ pub enum Event {
     Notice { message: String, error: bool },
 }
 
-/// What is done once a command has worked.
+/// What is done once a job's commands have worked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum After {
     /// Reads the installation again.
@@ -72,29 +111,80 @@ enum After {
     Updates,
 }
 
-/// A command that changes the installation while the status bar shows what it writes.
-pub struct Job {
-    /// What is being done, with "正在" in front, for the status bar: "正在安装工具链 nightly".
-    pub title: String,
-    /// The same without "正在", for when the user ends the job: "安装工具链 nightly".
+/// One command of a job, and what to say about it.
+struct Step {
+    /// What the terminal says before the command's output: `更新 ripgrep 14.1.0 → 14.1.1`.
+    heading: String,
+    /// The toolchain or crate the command is working on, for its row to say so.
+    target: Option<String>,
+    invocation: Invocation,
+}
+
+/// A job before its first command starts.
+struct Task {
+    /// What the job is doing as a whole, without `正在`: `更新全局包`.
     subject: String,
-    /// What to say once it worked.
+    /// What to say once every command worked.
     done: String,
-    /// What the command has written so far, oldest line first.
-    pub output: Vec<String>,
+    after: After,
+    /// The commands to run, each once the one before it worked.
+    steps: Vec<Step>,
+}
+
+/// A job that changes the installation while the status bar and the terminal show what it writes.
+pub struct Job {
+    subject: String,
+    done: String,
+    /// What the command running now has written so far, oldest line first.
+    output: Vec<String>,
+    step: Step,
+    /// The commands still to run.
+    steps: VecDeque<Step>,
+    /// How many commands have worked so far.
+    finished: usize,
     command: Option<Arc<core::process::Running>>,
-    /// The exit codes that mean the command worked.
+    /// The exit codes that mean a command worked.
     success_codes: &'static [i32],
     cancelled: bool,
     after: After,
+    started: Instant,
+    step_started: Instant,
 }
 
-/// What a job is before its command starts.
-struct Task {
-    /// What is being done, without "正在": the status bar adds it, a cancellation reports it.
-    subject: String,
-    done: String,
-    after: After,
+impl Job {
+    /// What is being done, for the status bar: `正在更新工具链 stable`, or `正在更新全局包（2/3）`
+    /// once there is more than one command.
+    pub fn title(&self) -> String {
+        if self.finished == 0 && self.steps.is_empty() {
+            format!("正在{}", self.step.heading)
+        } else {
+            format!(
+                "正在{}（{}/{}）",
+                self.subject,
+                self.finished + 1,
+                self.step_count()
+            )
+        }
+    }
+
+    fn step_count(&self) -> usize {
+        self.finished + 1 + self.steps.len()
+    }
+
+    /// What the command running now has written so far, oldest line first.
+    pub fn output(&self) -> &[String] {
+        &self.output
+    }
+
+    /// The toolchain or crate the command running now is working on.
+    pub fn target(&self) -> Option<&str> {
+        self.step.target.as_deref()
+    }
+
+    /// How long the job has been running.
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
 }
 
 pub struct RustState {
@@ -106,10 +196,14 @@ pub struct RustState {
     pub details: HashMap<String, Loadable<ToolchainDetails>>,
     /// What the list of installed crates is filtered by.
     pub query: String,
-    /// The command changing the installation right now.
+    /// The commands changing the installation right now.
     job: Option<Job>,
     /// What the last `rustup check` said about each toolchain.
     pub updates: Vec<Update>,
+    /// What the last check of the registries said; `None` before any was made.
+    pub crate_updates: Option<Loadable<CrateUpdates>>,
+    /// Everything the commands of this session wrote, oldest first.
+    pub log: Vec<LogLine>,
 }
 
 impl EventEmitter<Event> for RustState {}
@@ -124,12 +218,30 @@ impl RustState {
             query: String::new(),
             job: None,
             updates: Vec::new(),
+            crate_updates: None,
+            log: Vec::new(),
         };
         this.refresh(cx);
         this
     }
 
-    /// The command changing the installation right now.
+    /// A state that holds only the lines of the terminal, for the tests of what shows them.
+    #[cfg(test)]
+    pub(crate) fn with_log(log: Vec<LogLine>) -> Self {
+        Self {
+            snapshot: None,
+            refreshing: false,
+            disk: DiskUsage::default(),
+            details: HashMap::new(),
+            query: String::new(),
+            job: None,
+            updates: Vec::new(),
+            crate_updates: None,
+            log,
+        }
+    }
+
+    /// The job changing the installation right now.
     pub fn job(&self) -> Option<&Job> {
         self.job.as_ref()
     }
@@ -141,6 +253,81 @@ impl RustState {
             .find(|update| update.toolchain == toolchain)?
             .version
             .as_deref()
+    }
+
+    /// The crates the last check found a newer version for, in the order they are installed.
+    ///
+    /// A crate that is no longer at the version it was when the registry was asked is left out:
+    /// what the registry said then is no longer what it would say.
+    pub fn outdated_crates(&self) -> impl Iterator<Item = (&InstalledCrate, &CrateUpdate)> {
+        let updates = match self.crate_updates.as_ref() {
+            Some(Loadable::Loaded(found)) => &found.updates[..],
+            _ => &[],
+        };
+        let installed = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.crates.as_deref().ok())
+            .unwrap_or(&[]);
+        updates.iter().filter_map(move |update| {
+            let krate = installed.iter().find(|krate| krate.name == update.name)?;
+            (krate.version == update.installed).then_some((krate, update))
+        })
+    }
+
+    /// The last command that ended: what it was about, and how it went. `None` before any did, and
+    /// once the terminal is cleared. A command still running is passed over.
+    pub fn last_command(&self) -> Option<(&str, End)> {
+        let backwards = self.log.iter().rev();
+        let end = backwards.clone().find_map(|line| match line {
+            LogLine::Ended(end) => Some(*end),
+            _ => None,
+        })?;
+        // Its heading is the nearest one before its end.
+        let heading = backwards
+            .skip_while(|line| !matches!(line, LogLine::Ended(_)))
+            .skip(1)
+            .find_map(|line| match line {
+                LogLine::Heading(heading) => Some(heading.as_str()),
+                _ => None,
+            })?;
+        Some((heading, end))
+    }
+
+    /// The newer version the last check found for `krate`, while it still has the version it had
+    /// when the registry was asked.
+    pub fn crate_update(&self, krate: &InstalledCrate) -> Option<&CrateUpdate> {
+        self.outdated_crates()
+            .find(|(installed, _)| installed.name == krate.name)
+            .map(|(_, update)| update)
+    }
+
+    /// Empties the terminal. What the command that is running goes on writing still shows.
+    pub fn clear_log(&mut self, cx: &mut Context<Self>) {
+        self.log.clear();
+        cx.notify();
+    }
+
+    /// Everything the terminal shows, one line under the other.
+    pub fn terminal_text(&self) -> String {
+        let mut text = String::new();
+        let mut add = |line: &str| {
+            text.push_str(line);
+            text.push('\n');
+        };
+        for line in &self.log {
+            match line {
+                LogLine::Heading(heading) => add(&format!("── {heading}")),
+                LogLine::Output(output) => add(output),
+                LogLine::Ended(end) => add(&end.label()),
+            }
+        }
+        if let Some(job) = &self.job {
+            for line in &job.output {
+                add(line);
+            }
+        }
+        text
     }
 
     /// Reads the whole installation again in the background.
@@ -161,13 +348,14 @@ impl RustState {
         let Some(snapshot) = self.snapshot.as_ref() else {
             return;
         };
+        let about = format!("把 {toolchain} 设为默认工具链");
         self.run(
-            Task {
-                subject: format!("把 {toolchain} 设为默认工具链"),
-                done: format!("{toolchain} 已设为默认工具链"),
-                after: After::Reload,
-            },
-            snapshot.rustup().set_default(toolchain),
+            Task::one(
+                about,
+                format!("{toolchain} 已设为默认工具链"),
+                After::Reload,
+                snapshot.rustup().set_default(toolchain),
+            ),
             SUCCESS,
             cx,
         );
@@ -179,12 +367,12 @@ impl RustState {
         let invocation = snapshot.rustup().install(name)?;
         let name = name.trim();
         self.run(
-            Task {
-                subject: format!("安装工具链 {name}"),
-                done: format!("工具链 {name} 安装完成"),
-                after: After::ReloadToolchains,
-            },
-            invocation,
+            Task::one(
+                format!("安装工具链 {name}"),
+                format!("工具链 {name} 安装完成"),
+                After::ReloadToolchains,
+                invocation,
+            ),
             SUCCESS,
             cx,
         );
@@ -197,12 +385,13 @@ impl RustState {
             return;
         };
         self.run(
-            Task {
-                subject: format!("更新工具链 {toolchain}"),
-                done: format!("工具链 {toolchain} 已更新"),
-                after: After::ReloadToolchains,
-            },
-            snapshot.rustup().update(toolchain),
+            Task::one(
+                format!("更新工具链 {toolchain}"),
+                format!("工具链 {toolchain} 已更新"),
+                After::ReloadToolchains,
+                snapshot.rustup().update(toolchain),
+            )
+            .on(toolchain),
             SUCCESS,
             cx,
         );
@@ -214,12 +403,12 @@ impl RustState {
             return;
         };
         self.run(
-            Task {
-                subject: "更新全部工具链".into(),
-                done: "工具链已全部更新".into(),
-                after: After::ReloadToolchains,
-            },
-            snapshot.rustup().update_all(),
+            Task::one(
+                "更新全部工具链".into(),
+                "工具链已全部更新".into(),
+                After::ReloadToolchains,
+                snapshot.rustup().update_all(),
+            ),
             SUCCESS,
             cx,
         );
@@ -231,15 +420,115 @@ impl RustState {
             return;
         };
         self.run(
-            Task {
-                subject: "检查工具链更新".into(),
+            Task::one(
+                "检查工具链更新".into(),
                 // Replaced by what the check reports.
-                done: String::new(),
-                after: After::Updates,
-            },
+                String::new(),
+                After::Updates,
+                snapshot.rustup().check(),
+            ),
             // `rustup check` exits with 100 once it finds an update.
-            snapshot.rustup().check(),
             CHECK_SUCCESS_CODES,
+            cx,
+        );
+    }
+
+    /// Asks the registries which installed crates have a newer version.
+    pub fn check_crate_updates(&mut self, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return;
+        };
+        let Ok(crates) = &snapshot.crates else {
+            return;
+        };
+        let crates = crates.clone();
+        let config = Self::config_table(snapshot);
+        self.crate_updates = Some(Loadable::Loading);
+        cx.notify();
+
+        load(
+            cx,
+            move || crate_updates::check(&crates, config.as_ref()),
+            |this, found, cx| {
+                this.crate_updates = Some(match found {
+                    Ok(found) => Loadable::Loaded(found),
+                    Err(message) => Loadable::Failed(message),
+                });
+                cx.notify();
+            },
+        );
+    }
+
+    /// Brings up to date crates the last check found newer versions for, one after the other, in
+    /// the order they are installed.
+    ///
+    /// `only` names the ones to bring up to date; every one of them when it is `None`. The job
+    /// stops at the first crate that is not updated, leaving the rest as they are.
+    pub fn update_crates(&mut self, only: Option<&[String]>, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return;
+        };
+        let Some(cargo) = snapshot.cargo() else {
+            cx.emit(Event::Notice {
+                message: "没有找到 cargo：已安装的工具链都不带 cargo，无法更新全局包".into(),
+                error: true,
+            });
+            return;
+        };
+        let cargo_home = &snapshot.paths.cargo_home.path;
+        let host = snapshot.host_triple.as_deref();
+        let config = Self::config_table(snapshot);
+
+        let outdated: Vec<_> = self
+            .outdated_crates()
+            .filter(|(krate, _)| only.is_none_or(|only| only.contains(&krate.name)))
+            .collect();
+        let mut steps = Vec::with_capacity(outdated.len());
+        for (krate, update) in &outdated {
+            let command = crate_updates::update(
+                &cargo,
+                cargo_home,
+                krate,
+                &update.latest,
+                config.as_ref(),
+                host,
+            );
+            let invocation = match command {
+                Ok(invocation) => invocation,
+                Err(reason) => {
+                    cx.emit(Event::Notice {
+                        message: format!("无法更新 {}：{reason}", krate.name),
+                        error: true,
+                    });
+                    return;
+                }
+            };
+            steps.push(Step {
+                heading: format!("更新 {} {} → {}", krate.name, krate.version, update.latest),
+                target: Some(krate.name.clone()),
+                invocation,
+            });
+        }
+        // One crate makes a job of one command, which the status bar names as such.
+        let (subject, done) = match outdated.as_slice() {
+            [] => return,
+            [(krate, update)] => (
+                steps[0].heading.clone(),
+                format!("{} 已更新到 {}", krate.name, update.latest),
+            ),
+            many => (
+                "更新全局包".to_string(),
+                format!("{} 个全局包已更新", many.len()),
+            ),
+        };
+        self.run(
+            Task {
+                subject,
+                done,
+                after: After::Reload,
+                steps,
+            },
+            SUCCESS,
             cx,
         );
     }
@@ -257,12 +546,12 @@ impl RustState {
             return;
         };
         self.run(
-            Task {
-                subject: format!("卸载 {name}"),
-                done: format!("{name} 已卸载"),
-                after: After::Reload,
-            },
-            core::crates_meta::uninstall(&cargo, cargo_home, name),
+            Task::one(
+                format!("卸载 {name}"),
+                format!("{name} 已卸载"),
+                After::Reload,
+                core::crates_meta::uninstall(&cargo, cargo_home, name),
+            ),
             SUCCESS,
             cx,
         );
@@ -441,91 +730,128 @@ impl RustState {
         );
     }
 
-    /// Starts `invocation` and follows its output until it ends.
+    /// Starts the job and follows its commands until the last of them ends or one fails.
     ///
-    /// One command changes the installation at a time: rustup would make the others wait anyway.
-    fn run(
-        &mut self,
-        task: Task,
-        invocation: core::process::Invocation,
-        success_codes: &'static [i32],
-        cx: &mut Context<Self>,
-    ) {
+    /// One job changes the installation at a time: rustup would make the others wait anyway.
+    fn run(&mut self, task: Task, success_codes: &'static [i32], cx: &mut Context<Self>) {
         if self.job.is_some() {
             return;
         }
+        let Task {
+            subject,
+            done,
+            after,
+            steps,
+        } = task;
+        let mut steps: VecDeque<Step> = steps.into();
+        let Some(step) = steps.pop_front() else {
+            return;
+        };
+        let now = Instant::now();
+        self.log.push(LogLine::Heading(step.heading.clone()));
         self.job = Some(Job {
-            title: format!("正在{}", task.subject),
-            subject: task.subject,
-            done: task.done,
+            subject,
+            done,
             output: Vec::new(),
+            step,
+            steps,
+            finished: 0,
             command: None,
             success_codes,
             cancelled: false,
-            after: task.after,
+            after,
+            started: now,
+            step_started: now,
         });
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let started = cx
-                .background_executor()
-                .spawn(async move { core::process::start(&invocation) })
-                .await;
-            let command = match started {
-                Ok(command) => Arc::new(command),
-                Err(error) => {
-                    _ = this.update(cx, |this, cx| this.end_job(Err(error), cx));
+            loop {
+                let next = this
+                    .update(cx, |this, _| {
+                        Some(this.job.as_ref()?.step.invocation.clone())
+                    })
+                    .ok()
+                    .flatten();
+                let Some(invocation) = next else {
+                    return;
+                };
+                let ended = follow(&this, cx, invocation).await;
+                let again = this
+                    .update(cx, |this, cx| this.step_ended(ended, cx))
+                    .ok()
+                    .unwrap_or(false);
+                if !again {
                     return;
                 }
-            };
-            _ = this.update(cx, |this, _| {
-                if let Some(job) = this.job.as_mut() {
-                    job.command = Some(command.clone());
-                }
-            });
-
-            let ended = loop {
-                cx.background_executor().timer(OUTPUT_TICK).await;
-                let polled = cx
-                    .background_executor()
-                    .spawn({
-                        let command = command.clone();
-                        async move { command.poll().map(|status| (status, command.output())) }
-                    })
-                    .await;
-                match polled {
-                    Ok((None, output)) => {
-                        _ = this.update(cx, |this, cx| {
-                            if let Some(job) = this.job.as_mut() {
-                                job.output = output;
-                            }
-                            cx.notify();
-                        })
-                    }
-                    // The command has ended and nothing more will come: all it wrote is here.
-                    Ok((Some(status), output)) => break Ok((status, output)),
-                    Err(error) => break Err(error),
-                }
-            };
-            _ = this.update(cx, |this, cx| this.end_job(ended, cx));
+            }
         })
         .detach();
     }
 
-    /// Records how the command ended, reads the installation again if it changed anything, and
-    /// tells the window.
-    fn end_job(
+    /// Records how the job's command ended. Returns whether the job goes on with its next command.
+    fn step_ended(
         &mut self,
-        ended: io::Result<(std::process::ExitStatus, Vec<String>)>,
+        ended: io::Result<(ExitStatus, Vec<String>)>,
         cx: &mut Context<Self>,
-    ) {
-        let Some(job) = self.job.take() else {
-            return;
+    ) -> bool {
+        let Some(mut job) = self.job.take() else {
+            return false;
         };
+        let took = job.step_started.elapsed();
         let (result, output) = match ended {
             Ok((status, output)) => (Ok(status), output),
-            Err(error) => (Err(error), job.output),
+            // A command that could not be followed wrote no more than was read of it.
+            Err(error) => (Err(error), std::mem::take(&mut job.output)),
         };
+        let succeeded = result
+            .as_ref()
+            .is_ok_and(|status| job.success_codes.contains(&status.code().unwrap_or(-1)));
+        // A command the user cancelled may have changed part of the installation, but it did not
+        // work, so the ones after it are not started.
+        if succeeded
+            && !job.cancelled
+            && let Some(step) = job.steps.pop_front()
+        {
+            self.record(output, End::Done(took));
+            job.finished += 1;
+            job.step = step;
+            job.step_started = Instant::now();
+            job.output.clear();
+            job.command = None;
+            self.log.push(LogLine::Heading(job.step.heading.clone()));
+            self.job = Some(job);
+            cx.notify();
+            return true;
+        }
+        let end = if job.cancelled {
+            End::Cancelled(took)
+        } else if succeeded {
+            End::Done(took)
+        } else {
+            End::Failed(took)
+        };
+        self.record(output.clone(), end);
+        self.finish(job, result, output, cx);
+        false
+    }
+
+    /// Puts a finished command into the terminal: what it wrote, and how it ended. What it was
+    /// about went in as it started.
+    fn record(&mut self, output: Vec<String>, end: End) {
+        self.log.extend(output.into_iter().map(LogLine::Output));
+        self.log.push(LogLine::Ended(end));
+    }
+
+    /// Closes the job: reads the installation again if it changed anything, and tells the window
+    /// how the job ended.
+    fn finish(
+        &mut self,
+        job: Job,
+        result: io::Result<ExitStatus>,
+        output: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
         // The job is over for everything that showed it, whatever is made of how it ended.
         cx.notify();
         let succeeded = result
@@ -547,18 +873,34 @@ impl RustState {
         }
 
         let outcome = if job.cancelled {
-            Outcome::Cancelled(job.subject.clone())
+            let undone = job.steps.len() + usize::from(!succeeded);
+            let subject = if job.finished == 0 && undone <= 1 {
+                job.subject.clone()
+            } else {
+                format!(
+                    "{}（已完成 {} 个，未完成 {undone} 个）",
+                    job.subject, job.finished
+                )
+            };
+            Outcome::Cancelled(subject)
         } else if succeeded {
             Outcome::Done(done)
         } else {
-            Outcome::Failed {
-                message: result
-                    .err()
-                    .map(|error| error.to_string())
-                    .or_else(|| core::process::explain(output.iter().map(String::as_str)))
-                    .unwrap_or_else(|| "命令没有成功结束".to_string()),
-                output,
-            }
+            let reason = result
+                .err()
+                .map(|error| error.to_string())
+                .or_else(|| core::process::explain(output.iter().map(String::as_str)))
+                .unwrap_or_else(|| "命令没有成功结束".to_string());
+            let message = if job.finished == 0 && job.steps.is_empty() {
+                reason
+            } else {
+                format!(
+                    "{reason}（{} 这一步没有完成，之后还有 {} 步）",
+                    job.step.heading,
+                    job.steps.len()
+                )
+            };
+            Outcome::Failed { message, output }
         };
         cx.emit(Event::JobEnded(outcome));
     }
@@ -576,6 +918,79 @@ impl RustState {
             .as_ref()
             .map(|snapshot| snapshot.paths.cargo_home.path.clone())
     }
+
+    /// The Cargo configuration as a table, for the parts of it read straight from there.
+    fn config_table(snapshot: &Snapshot) -> Option<toml::Table> {
+        snapshot.config.as_ref().ok()?.as_ref()?.table()
+    }
+}
+
+impl Task {
+    /// A job of one command. `about` names it without `正在`, as the status bar and the
+    /// cancellation take it: `安装工具链 nightly`.
+    fn one(about: String, done: String, after: After, invocation: Invocation) -> Self {
+        Self {
+            subject: about.clone(),
+            done,
+            after,
+            steps: vec![Step {
+                heading: about,
+                target: None,
+                invocation,
+            }],
+        }
+    }
+
+    /// Says that the job's one command is working on the toolchain or crate called `name`.
+    fn on(mut self, name: &str) -> Self {
+        self.steps[0].target = Some(name.to_string());
+        self
+    }
+}
+
+/// Starts `invocation` and reads its output until it ends.
+async fn follow(
+    this: &WeakEntity<RustState>,
+    cx: &mut AsyncApp,
+    invocation: Invocation,
+) -> io::Result<(ExitStatus, Vec<String>)> {
+    let started = cx
+        .background_executor()
+        .spawn(async move { core::process::start(&invocation) })
+        .await;
+    let command = match started {
+        Ok(command) => Arc::new(command),
+        Err(error) => return Err(error),
+    };
+    _ = this.update(cx, |this, _| {
+        if let Some(job) = this.job.as_mut() {
+            job.command = Some(command.clone());
+        }
+    });
+
+    loop {
+        cx.background_executor().timer(OUTPUT_TICK).await;
+        let polled = cx
+            .background_executor()
+            .spawn({
+                let command = command.clone();
+                async move { command.poll().map(|status| (status, command.output())) }
+            })
+            .await;
+        match polled {
+            Ok((None, output)) => {
+                _ = this.update(cx, |this, cx| {
+                    if let Some(job) = this.job.as_mut() {
+                        job.output = output;
+                    }
+                    cx.notify();
+                })
+            }
+            // The command has ended and nothing more will come: all it wrote is here.
+            Ok((Some(status), output)) => return Ok((status, output)),
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// What to say about a check, in one line.
@@ -588,6 +1003,17 @@ fn summarise_updates(updates: &[Update]) -> String {
         [] => "所有工具链都已是最新".to_string(),
         [one] => format!("{} 有可用更新", one.toolchain),
         many => format!("有 {} 个工具链可以更新", many.len()),
+    }
+}
+
+/// A duration as a clock reads it: `00:12`, `03:05`, `1:02:03`.
+pub fn format_elapsed(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    let (hours, rest) = (seconds / 3600, seconds % 3600);
+    let (minutes, seconds) = (rest / 60, rest % 60);
+    match hours {
+        0 => format!("{minutes:02}:{seconds:02}"),
+        hours => format!("{hours}:{minutes:02}:{seconds:02}"),
     }
 }
 
@@ -606,4 +1032,505 @@ fn load<T: Send + 'static>(
         });
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{AppContext as _, Entity, TestAppContext};
+
+    use super::*;
+    use crate::ui::test_support::{fake_installation, snapshot_of};
+
+    #[test]
+    fn elapsed_time_reads_like_a_clock() {
+        let elapsed = |seconds: u64| format_elapsed(Duration::from_secs(seconds));
+
+        assert_eq!(elapsed(0), "00:00");
+        assert_eq!(elapsed(12), "00:12");
+        assert_eq!(elapsed(185), "03:05");
+        assert_eq!(elapsed(3600), "1:00:00");
+        assert_eq!(elapsed(3723), "1:02:03");
+        assert_eq!(format_elapsed(Duration::from_millis(12_999)), "00:12");
+    }
+
+    #[test]
+    fn a_command_s_end_says_how_it_went_and_how_long_it_took() {
+        let took = Duration::from_secs(75);
+
+        assert_eq!(End::Done(took).label(), "完成，用时 01:15");
+        assert_eq!(End::Failed(took).label(), "失败，用时 01:15");
+        assert_eq!(End::Cancelled(Duration::ZERO).label(), "已取消，用时 00:00");
+    }
+
+    fn line(text: &str) -> LogLine {
+        LogLine::Output(text.to_string())
+    }
+
+    /// A job whose one command has written `output` so far.
+    fn job(heading: &str, output: &[&str]) -> Job {
+        let now = Instant::now();
+        Job {
+            subject: heading.to_string(),
+            done: "done".into(),
+            output: output.iter().map(|text| text.to_string()).collect(),
+            step: Step {
+                heading: heading.to_string(),
+                target: None,
+                invocation: Invocation::new("sh", &[]),
+            },
+            steps: VecDeque::new(),
+            finished: 0,
+            command: None,
+            success_codes: SUCCESS,
+            cancelled: false,
+            after: After::Reload,
+            started: now,
+            step_started: now,
+        }
+    }
+
+    #[test]
+    fn the_terminal_s_text_is_what_it_shows_one_line_under_the_other() {
+        let mut state = RustState::with_log(vec![
+            LogLine::Heading("更新工具链 stable".into()),
+            line("info: syncing channel updates for 'stable'"),
+            LogLine::Ended(End::Done(Duration::from_secs(9))),
+            LogLine::Heading("更新 ripgrep 14.1.0 → 16.0.0".into()),
+        ]);
+        assert_eq!(
+            state.terminal_text(),
+            "── 更新工具链 stable\n\
+             info: syncing channel updates for 'stable'\n\
+             完成，用时 00:09\n\
+             ── 更新 ripgrep 14.1.0 → 16.0.0\n"
+        );
+        assert_eq!(
+            state.last_command(),
+            Some(("更新工具链 stable", End::Done(Duration::from_secs(9))))
+        );
+
+        // What the command that runs has written comes last.
+        state.job = Some(job(
+            "更新 ripgrep 14.1.0 → 16.0.0",
+            &["   Compiling ripgrep v16.0.0", "    Finished"],
+        ));
+        assert!(state.terminal_text().ends_with(
+            "── 更新 ripgrep 14.1.0 → 16.0.0\n   Compiling ripgrep v16.0.0\n    Finished\n"
+        ));
+
+        // Clearing the terminal leaves what that command writes from then on.
+        state.log.clear();
+        assert_eq!(state.last_command(), None);
+        assert_eq!(
+            state.terminal_text(),
+            "   Compiling ripgrep v16.0.0\n    Finished\n"
+        );
+    }
+
+    fn snapshot(crates: &[(&str, &str)]) -> Snapshot {
+        Snapshot {
+            paths: core::env::RustPaths::resolve(None, None, None),
+            rustup_program: PathBuf::new(),
+            rustup: None,
+            host_triple: None,
+            toolchains: Ok(core::ToolchainSet::default()),
+            crates: Ok(crates
+                .iter()
+                .map(|(name, version)| InstalledCrate {
+                    name: name.to_string(),
+                    version: version.to_string(),
+                    bins: Vec::new(),
+                    source: core::CrateSource::Registry("https://index.crates.io/".into()),
+                    options: Default::default(),
+                })
+                .collect()),
+            config: Ok(None),
+        }
+    }
+
+    fn update_of(name: &str, installed: &str, latest: &str) -> CrateUpdate {
+        CrateUpdate {
+            name: name.into(),
+            installed: installed.into(),
+            latest: latest.into(),
+        }
+    }
+
+    /// What is offered as an update, as `(crate, version)`, in the order of the list.
+    fn offered(state: &RustState) -> Vec<(&str, &str)> {
+        state
+            .outdated_crates()
+            .map(|(krate, update)| (krate.name.as_str(), update.latest.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn an_update_is_offered_for_as_long_as_the_crate_is_at_the_version_that_was_asked_about() {
+        let mut state = RustState::with_log(Vec::new());
+        // Before any check nothing is offered.
+        assert_eq!(offered(&state), Vec::<(&str, &str)>::new());
+
+        state.crate_updates = Some(Loadable::Loaded(CrateUpdates {
+            updates: vec![
+                update_of("ripgrep", "14.1.0", "16.0.0"),
+                update_of("just", "1.5.11", "1.59.0"),
+            ],
+            ..Default::default()
+        }));
+        // Nor is anything for a crate that is not installed.
+        assert_eq!(offered(&state), Vec::<(&str, &str)>::new());
+
+        state.snapshot = Some(snapshot(&[
+            ("ripgrep", "14.1.0"),
+            ("just", "1.5.11"),
+            ("starship", "1.20.0"),
+        ]));
+        assert_eq!(offered(&state), [("ripgrep", "16.0.0"), ("just", "1.59.0")]);
+        let crates = state.snapshot.as_ref().unwrap().crates.as_ref().unwrap();
+        assert_eq!(
+            state
+                .crate_update(&crates[0])
+                .map(|update| update.latest.as_str()),
+            Some("16.0.0")
+        );
+        assert_eq!(state.crate_update(&crates[2]), None);
+
+        // ripgrep has moved on since the check, by whatever hand: what the registry said then
+        // is not what it would say now.
+        state.snapshot = Some(snapshot(&[("ripgrep", "16.0.0"), ("just", "1.5.11")]));
+        assert_eq!(offered(&state), [("just", "1.59.0")]);
+
+        // While the registries are being asked again, nothing is offered.
+        state.crate_updates = Some(Loadable::Loading);
+        assert_eq!(offered(&state), Vec::<(&str, &str)>::new());
+    }
+
+    /// A command of a job that runs `script`.
+    fn step(heading: &str, script: &str) -> Step {
+        Step {
+            heading: heading.to_string(),
+            target: None,
+            invocation: Invocation::new("sh", &["-c", script]),
+        }
+    }
+
+    fn task(steps: Vec<Step>) -> Task {
+        Task {
+            subject: "更新全局包".into(),
+            done: format!("{} 个全局包已更新", steps.len()),
+            after: After::Updates,
+            steps,
+        }
+    }
+
+    /// A state whose events are kept, to see what it told the window.
+    fn watched(cx: &mut TestAppContext) -> (Entity<RustState>, Entity<Vec<Event>>) {
+        cx.update(|cx| {
+            let state = cx.new(|_| RustState::with_log(Vec::new()));
+            let events = cx.new(|_| Vec::new());
+            cx.subscribe(&state, {
+                let events = events.clone();
+                move |_, event: &Event, cx| {
+                    events.update(cx, |events, _| events.push(event.clone()))
+                }
+            })
+            .detach();
+            (state, events)
+        })
+    }
+
+    fn tick(cx: &mut TestAppContext) {
+        cx.executor().advance_clock(OUTPUT_TICK);
+        cx.run_until_parked();
+    }
+
+    /// Reads the job's title and what its command has written.
+    fn progress(
+        state: &Entity<RustState>,
+        cx: &mut TestAppContext,
+    ) -> Option<(String, Vec<String>)> {
+        state.read_with(cx, |state, _| {
+            state.job().map(|job| (job.title(), job.output().to_vec()))
+        })
+    }
+
+    /// Lets the job run to its end. Its clock is the test's, which is moved on for it to read its
+    /// commands by; the commands themselves take what time they take.
+    fn let_job_end(cx: &mut TestAppContext, state: &Entity<RustState>) {
+        for _ in 0..600 {
+            tick(cx);
+            if progress(state, cx).is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the job did not end");
+    }
+
+    /// What the terminal was left with, without how long each command took.
+    fn terminal(state: &RustState) -> Vec<String> {
+        state
+            .log
+            .iter()
+            .map(|line| match line {
+                LogLine::Heading(heading) => format!("── {heading}"),
+                LogLine::Output(output) => output.clone(),
+                LogLine::Ended(End::Done(_)) => "完成".into(),
+                LogLine::Ended(End::Failed(_)) => "失败".into(),
+                LogLine::Ended(End::Cancelled(_)) => "已取消".into(),
+            })
+            .collect()
+    }
+
+    fn terminal_of(state: &Entity<RustState>, cx: &mut TestAppContext) -> Vec<String> {
+        cx.update(|cx| terminal(state.read(cx)))
+    }
+
+    fn events_of(events: &Entity<Vec<Event>>, cx: &mut TestAppContext) -> Vec<Event> {
+        events.read_with(cx, |events, _| events.clone())
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_job_runs_its_commands_in_turn_and_the_terminal_shows_all_of_them(cx: &mut TestAppContext) {
+        let (state, events) = watched(cx);
+        state.update(cx, |state, cx| {
+            state.run(
+                task(vec![
+                    step("更新 a 1.0.0 → 1.1.0", "echo one"),
+                    step(
+                        "更新 b 2.0.0 → 2.1.0",
+                        "echo two; echo 'b - update available: 2.0.0 -> 2.1.0'",
+                    ),
+                ]),
+                SUCCESS,
+                cx,
+            )
+        });
+        assert_eq!(
+            progress(&state, cx),
+            Some(("正在更新全局包（1/2）".into(), Vec::new()))
+        );
+
+        let_job_end(cx, &state);
+
+        assert_eq!(progress(&state, cx), None);
+        assert_eq!(
+            terminal_of(&state, cx),
+            [
+                "── 更新 a 1.0.0 → 1.1.0",
+                "one",
+                "完成",
+                "── 更新 b 2.0.0 → 2.1.0",
+                "two",
+                "b - update available: 2.0.0 -> 2.1.0",
+                "完成",
+            ]
+        );
+        // The last command's report is what the job has to say for itself.
+        assert_eq!(
+            events_of(&events, cx),
+            [Event::JobEnded(Outcome::Done("b 有可用更新".into()))]
+        );
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_command_that_fails_ends_the_job_and_the_commands_after_it_are_not_run(
+        cx: &mut TestAppContext,
+    ) {
+        let (state, events) = watched(cx);
+        state.update(cx, |state, cx| {
+            state.run(
+                task(vec![
+                    step("更新 a 1.0.0 → 1.1.0", "echo one"),
+                    step(
+                        "更新 b 2.0.0 → 2.1.0",
+                        "echo started; echo 'error: could not compile `b`'; exit 101",
+                    ),
+                    step("更新 c 3.0.0 → 3.1.0", "echo three"),
+                ]),
+                SUCCESS,
+                cx,
+            )
+        });
+
+        let_job_end(cx, &state);
+
+        assert_eq!(
+            terminal_of(&state, cx),
+            [
+                "── 更新 a 1.0.0 → 1.1.0",
+                "one",
+                "完成",
+                "── 更新 b 2.0.0 → 2.1.0",
+                "started",
+                "error: could not compile `b`",
+                "失败",
+            ]
+        );
+        assert_eq!(
+            events_of(&events, cx),
+            [Event::JobEnded(Outcome::Failed {
+                message: "error: could not compile `b`（更新 b 2.0.0 → 2.1.0 这一步没有完成，之后还有 1 步）"
+                    .into(),
+                output: vec!["started".into(), "error: could not compile `b`".into()],
+            })]
+        );
+
+        // Of a job of one command, only why it failed is said.
+        state.update(cx, |state, cx| {
+            state.run(
+                Task::one(
+                    "更新 c 3.0.0 → 3.1.0".into(),
+                    "c 已更新到 3.1.0".into(),
+                    After::Updates,
+                    Invocation::new("sh", &["-c", "echo 'error: nope'; exit 1"]),
+                ),
+                SUCCESS,
+                cx,
+            )
+        });
+        let_job_end(cx, &state);
+        assert_eq!(
+            events_of(&events, cx)[1..],
+            [Event::JobEnded(Outcome::Failed {
+                message: "error: nope".into(),
+                output: vec!["error: nope".into()],
+            })]
+        );
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn cancelling_stops_the_job_with_the_command_that_is_running(cx: &mut TestAppContext) {
+        let (state, events) = watched(cx);
+        state.update(cx, |state, cx| {
+            state.run(
+                task(vec![
+                    step("更新 a 1.0.0 → 1.1.0", "echo one; exec sleep 30"),
+                    step("更新 b 2.0.0 → 2.1.0", "echo two"),
+                ]),
+                SUCCESS,
+                cx,
+            )
+        });
+        for _ in 0..200 {
+            tick(cx);
+            if progress(&state, cx).is_some_and(|(_, output)| output == ["one"]) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            progress(&state, cx),
+            Some(("正在更新全局包（1/2）".into(), vec!["one".to_string()]))
+        );
+
+        state.update(cx, |state, cx| state.cancel_job(cx));
+        let_job_end(cx, &state);
+
+        assert_eq!(
+            terminal_of(&state, cx),
+            ["── 更新 a 1.0.0 → 1.1.0", "one", "已取消"]
+        );
+        assert_eq!(
+            events_of(&events, cx),
+            [Event::JobEnded(Outcome::Cancelled(
+                "更新全局包（已完成 0 个，未完成 2 个）".into()
+            ))]
+        );
+    }
+
+    /// What the job that runs is doing: its title, the crate its command works on, and the
+    /// commands to come, each with the crate it works on.
+    type Plan = (String, Option<String>, Vec<(String, Option<String>)>);
+
+    fn plan(state: &RustState) -> Plan {
+        let job = state.job().expect("a job to have started");
+        (
+            job.title(),
+            job.target().map(str::to_string),
+            job.steps
+                .iter()
+                .map(|step| (step.heading.clone(), step.target.clone()))
+                .collect(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn only_the_crates_named_are_updated_in_the_order_they_are_installed(cx: &mut TestAppContext) {
+        let home = fake_installation();
+        // A state of that installation after a check of the registries, asked to update `only`.
+        let asked = |cx: &mut TestAppContext, only: Option<&[String]>| {
+            let (state, _) = watched(cx);
+            state.update(cx, |state, cx| {
+                state.snapshot = Some(snapshot_of(
+                    &home,
+                    &[
+                        ("ripgrep", "14.1.0"),
+                        ("just", "1.5.11"),
+                        ("starship", "1.20.0"),
+                        ("legacy-tool", "0.9.0"),
+                    ],
+                ));
+                state.crate_updates = Some(Loadable::Loaded(CrateUpdates {
+                    updates: vec![
+                        update_of("ripgrep", "14.1.0", "16.0.0"),
+                        update_of("just", "1.5.11", "1.59.0"),
+                        update_of("starship", "1.20.0", "1.21.0"),
+                    ],
+                    ..Default::default()
+                }));
+                state.update_crates(only, cx);
+            });
+            state
+        };
+
+        // Those named, in the order of the list rather than of the names; one with no newer
+        // version to go to is passed over.
+        let state = asked(
+            cx,
+            Some(&["just".into(), "legacy-tool".into(), "ripgrep".into()]),
+        );
+        assert_eq!(
+            state.read_with(cx, |state, _| plan(state)),
+            (
+                "正在更新全局包（1/2）".into(),
+                Some("ripgrep".into()),
+                vec![("更新 just 1.5.11 → 1.59.0".into(), Some("just".into()))],
+            )
+        );
+
+        // Every crate with a newer version when none is named.
+        let state = asked(cx, None);
+        assert_eq!(
+            state.read_with(cx, |state, _| plan(state)),
+            (
+                "正在更新全局包（1/3）".into(),
+                Some("ripgrep".into()),
+                vec![
+                    ("更新 just 1.5.11 → 1.59.0".into(), Some("just".into())),
+                    (
+                        "更新 starship 1.20.0 → 1.21.0".into(),
+                        Some("starship".into())
+                    ),
+                ],
+            )
+        );
+
+        // One crate makes a job of one command, which the status bar names as such.
+        let state = asked(cx, Some(&["starship".into()]));
+        assert_eq!(
+            state.read_with(cx, |state, _| plan(state)),
+            (
+                "正在更新 starship 1.20.0 → 1.21.0".into(),
+                Some("starship".into()),
+                Vec::new(),
+            )
+        );
+
+        std::fs::remove_dir_all(&home).expect("to remove the fake toolchain");
+    }
 }

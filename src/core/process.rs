@@ -18,7 +18,7 @@ use std::{
 const TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The most lines a [`Running`] command keeps of its output.
-const OUTPUT_LINES: usize = 2_000;
+const OUTPUT_LINES: usize = 5_000;
 
 /// How long after a command has exited its output is still waited for.
 const DRAIN_TIME: Duration = Duration::from_secs(1);

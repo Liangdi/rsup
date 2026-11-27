@@ -94,6 +94,14 @@ pub struct CargoConfig {
     pub registry: RegistrySource,
 }
 
+impl CargoConfig {
+    /// The configuration as a table, for the parts of it read straight from there; `None` when it
+    /// is not TOML cargo could read.
+    pub fn table(&self) -> Option<toml::Table> {
+        self.content.parse().ok()
+    }
+}
+
 /// Where the configuration is read from and created: `config.toml` in the Cargo home.
 pub fn config_path(cargo_home: &Path) -> PathBuf {
     cargo_home.join("config.toml")
@@ -136,38 +144,69 @@ pub fn analyze(path: &Path, legacy: bool, content: String) -> CargoConfig {
 /// Works out which index stands in for crates.io, the way cargo resolves
 /// `[source.crates-io] replace-with`.
 pub fn detect_registry(table: &toml::Table) -> RegistrySource {
+    let Some((replacement, url)) = replacement(table) else {
+        return RegistrySource::Official;
+    };
+    let Some(url) = url else {
+        return RegistrySource::Custom {
+            name: replacement,
+            url: String::new(),
+        };
+    };
+    match mirror_serving(&url) {
+        Some(mirror) => RegistrySource::Mirror(mirror),
+        None => RegistrySource::Custom {
+            name: replacement,
+            url: url.strip_prefix("sparse+").unwrap_or(&url).to_string(),
+        },
+    }
+}
+
+/// The source that stands in for crates.io: the name `replace-with` gives it, and the index it
+/// serves when the configuration says.
+///
+/// A mirror serves either a sparse index (`registry = "sparse+…"`) or a git one (`git = "…"`).
+fn replacement(table: &toml::Table) -> Option<(String, Option<String>)> {
     let source = |name: &str| {
         table
             .get("source")
             .and_then(|sources| sources.get(name))
             .and_then(Value::as_table)
     };
-    let Some(replacement) = source("crates-io")
-        .and_then(|crates_io| crates_io.get("replace-with"))
-        .and_then(Value::as_str)
-    else {
-        return RegistrySource::Official;
-    };
-    // A mirror serves either a sparse index (`registry = "sparse+…"`) or a git one (`git = "…"`).
-    let url = source(replacement).and_then(|mirror| {
+    let replacement = source("crates-io")?
+        .get("replace-with")?
+        .as_str()?
+        .to_string();
+    let url = source(&replacement).and_then(|mirror| {
         ["registry", "git"]
             .into_iter()
             .find_map(|key| mirror.get(key))
             .and_then(Value::as_str)
     });
-    let Some(url) = url else {
-        return RegistrySource::Custom {
-            name: replacement.to_string(),
-            url: String::new(),
-        };
-    };
-    match mirror_serving(url) {
-        Some(mirror) => RegistrySource::Mirror(mirror),
-        None => RegistrySource::Custom {
-            name: replacement.to_string(),
-            url: url.strip_prefix("sparse+").unwrap_or(url).to_string(),
-        },
-    }
+    Some((replacement, url.map(str::to_string)))
+}
+
+/// The sparse index that stands in for crates.io, to ask it about a crate directly; `None` unless
+/// crates.io is replaced by a sparse index.
+pub fn crates_io_index(table: &toml::Table) -> Option<String> {
+    let (_, url) = replacement(table)?;
+    url?.strip_prefix("sparse+").map(str::to_string)
+}
+
+/// The registry that `[registries.<name>]` puts at `url`: its name, as `cargo install --registry`
+/// wants it, and the index it wrote down, `sparse+…` or a git address. `None` when the
+/// configuration defines no registry there.
+pub fn registry_at<'a>(table: &'a toml::Table, url: &str) -> Option<(&'a str, &'a str)> {
+    table
+        .get("registries")
+        .and_then(Value::as_table)?
+        .iter()
+        .find_map(|(name, registry)| {
+            let index = registry.get("index").and_then(Value::as_str)?;
+            // `sparse+` and `registry+` name the kind of index in front of its address.
+            let found = index.split_once('+').map_or(index, |(_, address)| address) == url;
+            found.then_some((name.as_str(), index))
+        })
 }
 
 /// The mirror an index URL points at, recognised by its host.
@@ -539,6 +578,88 @@ registry = "sparse+https://rsproxy.cn/index/"
         assert_eq!(parsed.content, "[source\n");
         assert_eq!(parsed.registry.label(), "配置文件语法错误");
         assert!(!message.is_empty());
+    }
+
+    const ALIYUN: &str =
+        "\n[source.aliyun]\nregistry = \"sparse+https://mirrors.aliyun.com/crates.io-index/\"\n";
+
+    #[test]
+    fn the_sparse_index_behind_crates_io_is_named_only_while_one_replaces_it() {
+        let aliyun = format!("[source.crates-io]\nreplace-with = 'aliyun'{ALIYUN}");
+        assert_eq!(
+            crates_io_index(&aliyun.parse().unwrap()).as_deref(),
+            Some("https://mirrors.aliyun.com/crates.io-index/")
+        );
+
+        // A source that is defined but not in use does not count.
+        assert_eq!(crates_io_index(&ALIYUN.parse().unwrap()), None);
+        assert_eq!(
+            crates_io_index(&"[net]\noffline = true\n".parse().unwrap()),
+            None
+        );
+
+        // A git index cannot be asked the way a sparse one is.
+        let git = "[source.crates-io]\nreplace-with = 'tuna'\n[source.tuna]\ngit = \"https://mirrors.tuna.tsinghua.edu.cn/git/crates.io-index.git\"\n";
+        assert_eq!(crates_io_index(&git.parse().unwrap()), None);
+    }
+
+    #[test]
+    fn a_registry_is_found_by_the_address_of_its_index_and_only_where_it_is_defined() {
+        let config = format!(
+            "[registries.rsproxy-sparse]\nindex = \"sparse+https://rsproxy.cn/index/\"\n\
+             [registries.company]\nindex = \"https://git.example.com/index\"\n{ALIYUN}"
+        );
+        let config = config.parse().unwrap();
+
+        assert_eq!(
+            registry_at(&config, "https://rsproxy.cn/index/"),
+            Some(("rsproxy-sparse", "sparse+https://rsproxy.cn/index/"))
+        );
+        assert_eq!(
+            registry_at(&config, "https://git.example.com/index"),
+            Some(("company", "https://git.example.com/index"))
+        );
+        // A source replacement is not a registry to install from by name.
+        assert_eq!(
+            registry_at(&config, "https://mirrors.aliyun.com/crates.io-index/"),
+            None
+        );
+        assert_eq!(
+            registry_at(&config, "https://mirrors.ustc.edu.cn/crates.io-index/"),
+            None
+        );
+        assert_eq!(
+            registry_at(
+                &"[registries.x]\nlocal-registry = \"/srv\"\n"
+                    .parse()
+                    .unwrap(),
+                "/srv"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn the_table_is_the_configuration_whenever_cargo_could_read_it() {
+        let parsed = analyze(
+            Path::new("/srv/cargo/config.toml"),
+            false,
+            "[build]\njobs = 2\n".to_string(),
+        );
+        assert_eq!(
+            parsed.table().unwrap()["build"]["jobs"].as_integer(),
+            Some(2)
+        );
+
+        assert!(
+            analyze(
+                Path::new("/srv/cargo/config.toml"),
+                false,
+                "[build\n".to_string()
+            )
+            .table()
+            .is_none()
+        );
     }
 
     #[test]

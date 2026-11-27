@@ -24,6 +24,20 @@ pub struct InstalledCrate {
     /// The executables the install placed in `$CARGO_HOME/bin`.
     pub bins: Vec<String>,
     pub source: CrateSource,
+    /// What the install was asked besides the crate, to be asked for again by an update.
+    pub options: InstallOptions,
+}
+
+/// The options an install was given, as cargo records them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstallOptions {
+    pub features: Vec<String>,
+    pub all_features: bool,
+    pub no_default_features: bool,
+    /// `release` unless the install said otherwise.
+    pub profile: Option<String>,
+    /// The target the crate was built for.
+    pub target: Option<String>,
 }
 
 impl InstalledCrate {
@@ -56,6 +70,11 @@ pub enum CrateSource {
 }
 
 impl CrateSource {
+    /// Whether the crate came from crates.io, from behind either of its two indexes.
+    pub fn is_crates_io(&self) -> bool {
+        matches!(self, Self::Registry(url) if is_crates_io(url))
+    }
+
     /// What kind of source this is: `crates.io`, `registry`, `git`, `path`, or `其他`.
     /// An empty source, from before cargo recorded one, is `未知来源`.
     pub fn kind(&self) -> &'static str {
@@ -128,29 +147,54 @@ pub fn parse(json: &str) -> io::Result<Vec<InstalledCrate>> {
         let Some((name, version, source)) = parse_key(key) else {
             continue;
         };
-        let bins = install
-            .get("bins")
-            .and_then(Value::as_array)
-            .map(|bins| {
-                bins.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
+        // A record from before cargo wrote a field down leaves it at its default.
+        let text = |key: &str| install.get(key).and_then(Value::as_str).map(str::to_string);
+        let flag = |key: &str| install.get(key).and_then(Value::as_bool).unwrap_or(false);
+        let options = InstallOptions {
+            features: install
+                .get("features")
+                .and_then(Value::as_array)
+                .map(|features| {
+                    features
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            all_features: flag("all_features"),
+            no_default_features: flag("no_default_features"),
+            profile: text("profile"),
+            target: text("target"),
+        };
         crates.insert(
             name.clone(),
             InstalledCrate {
                 name,
                 version,
-                bins,
+                bins: strings(install.get("bins")),
                 source: source
                     .as_deref()
                     .map_or_else(|| CrateSource::Other(String::new()), parse_source),
+                options,
             },
         );
     }
     Ok(crates.into_values().collect())
+}
+
+/// The strings in an array of the record; none when it is not there or not an array.
+fn strings(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Splits an install key, `name version (source)`, into its parts.
@@ -221,7 +265,63 @@ mod tests {
             version: version.to_string(),
             bins: bins.iter().map(|bin| bin.to_string()).collect(),
             source,
+            options: InstallOptions::default(),
         }
+    }
+
+    #[test]
+    fn an_install_s_options_are_read_and_absent_ones_left_at_their_defaults() {
+        let crates = parse(SAMPLE).unwrap();
+
+        // `ripgrep` is the one entry of the sample that carries them all.
+        assert_eq!(
+            crates.last().unwrap().options,
+            InstallOptions {
+                features: Vec::new(),
+                all_features: false,
+                no_default_features: false,
+                profile: Some("release".into()),
+                target: Some("aarch64-apple-darwin".into()),
+            }
+        );
+        // A record that says nothing about them, as one written by an older cargo.
+        assert_eq!(crates[1].options, InstallOptions::default());
+    }
+
+    #[test]
+    fn an_install_s_extra_options_are_kept() {
+        let crates = parse(
+            r#"{"installs": {"tool 1.0.0 (sparse+https://index.crates.io/)": {
+                "bins": ["tool"], "features": ["serde/derive", "color"], "all_features": false,
+                "no_default_features": true, "profile": "dev", "target": "x86_64-unknown-linux-gnu"
+            }}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            crates[0].options,
+            InstallOptions {
+                features: vec!["serde/derive".into(), "color".into()],
+                all_features: false,
+                no_default_features: true,
+                profile: Some("dev".into()),
+                target: Some("x86_64-unknown-linux-gnu".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn only_crates_io_either_way_round_counts_as_crates_io() {
+        assert!(CrateSource::Registry("https://index.crates.io/".into()).is_crates_io());
+        assert!(
+            CrateSource::Registry("https://github.com/rust-lang/crates.io-index".into())
+                .is_crates_io()
+        );
+        assert!(!CrateSource::Registry("https://rsproxy.cn/index/".into()).is_crates_io());
+        assert!(!CrateSource::Other(String::new()).is_crates_io());
+        assert!(
+            !CrateSource::Git("https://github.com/rust-lang/crates.io-index".into()).is_crates_io()
+        );
     }
 
     #[test]
@@ -267,12 +367,21 @@ mod tests {
                     &[],
                     CrateSource::Other(String::new())
                 ),
-                crate_(
-                    "ripgrep",
-                    "14.1.1",
-                    &["rg"],
-                    CrateSource::Git("https://github.com/BurntSushi/ripgrep?branch=master".into())
-                ),
+                InstalledCrate {
+                    options: InstallOptions {
+                        profile: Some("release".into()),
+                        target: Some("aarch64-apple-darwin".into()),
+                        ..InstallOptions::default()
+                    },
+                    ..crate_(
+                        "ripgrep",
+                        "14.1.1",
+                        &["rg"],
+                        CrateSource::Git(
+                            "https://github.com/BurntSushi/ripgrep?branch=master".into()
+                        )
+                    )
+                },
             ]
         );
     }

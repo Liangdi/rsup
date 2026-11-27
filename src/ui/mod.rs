@@ -1,9 +1,10 @@
-//! The window: a sidebar to pick a page, a top bar, the page, and a status bar.
+//! The window: a sidebar to pick a page, a top bar, the page above the terminal, and a status bar.
 
 mod config;
 mod crates;
 mod overview;
 mod state;
+mod terminal;
 mod toolchains;
 mod widgets;
 
@@ -11,12 +12,13 @@ use gpui_kit::{
     App, AppContext as _, Bounds, Context, Entity, FontWeight, Pixels, Point, Styled, Subscription,
     TitlebarOptions, Window, WindowBounds, WindowOptions,
     component::{
-        ActiveTheme, Icon, IconName, Sizable as _, Theme, ThemeMode, WindowExt,
+        ActiveTheme, Icon, IconName, Selectable as _, Sizable as _, Theme, ThemeMode, WindowExt,
         button::{Button, ButtonVariants as _},
         h_flex,
         input::{Input, InputEvent, InputState},
         label::Label,
         notification::Notification,
+        resizable::{resizable_panel, v_resizable},
         scroll::ScrollableElement as _,
         sidebar::{Sidebar, SidebarMenu, SidebarMenuItem, SidebarToggleButton},
         spinner::Spinner,
@@ -33,9 +35,13 @@ use crate::core::RegistrySource;
 use config::ConfigPage;
 use crates::CratesPage;
 use overview::OverviewPage;
-use state::{DirSize, Event, Loadable, Outcome, RustState};
+use state::{DirSize, Event, Loadable, Outcome, RustState, format_elapsed};
+use terminal::TerminalView;
 use toolchains::ToolchainsPage;
 use widgets::{ellipsis, registry_tag};
+
+/// How high the terminal opens under the page.
+const TERMINAL_HEIGHT: Pixels = px(280.);
 
 /// The pages the sidebar switches between.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +122,7 @@ pub struct Workbench {
     toolchains: Entity<ToolchainsPage>,
     crates: Entity<CratesPage>,
     config: Entity<ConfigPage>,
+    terminal: Entity<TerminalView>,
     #[allow(dead_code)]
     subscriptions: Vec<Subscription>,
 }
@@ -123,21 +130,40 @@ pub struct Workbench {
 impl Workbench {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = cx.new(RustState::new);
+        Self::around(state, window, cx)
+    }
+
+    /// The window around `state`: the pages read it, and the terminal follows its jobs.
+    fn around(state: Entity<RustState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索名称或命令"));
+        let terminal = cx.new(|cx| TerminalView::new(&state, cx));
+        let overview = cx.new(|cx| OverviewPage::new(&state, cx));
+        let toolchains = cx.new(|cx| ToolchainsPage::new(&state, window, cx));
+        let crates = cx.new(|cx| CratesPage::new(&state, window, cx));
+        let config = cx.new(|cx| ConfigPage::new(&state, window, cx));
 
         let mut this = Self {
-            state: state.clone(),
+            state,
             page: Page::Overview,
             sidebar_collapsed: false,
             search,
-            overview: cx.new(|cx| OverviewPage::new(&state, cx)),
-            toolchains: cx.new(|cx| ToolchainsPage::new(&state, window, cx)),
-            crates: cx.new(|cx| CratesPage::new(&state, window, cx)),
-            config: cx.new(|cx| ConfigPage::new(&state, window, cx)),
+            overview,
+            toolchains,
+            crates,
+            config,
+            terminal,
             subscriptions: Vec::new(),
         };
         this.subscriptions
-            .push(cx.observe(&this.state, |_, _, cx| cx.notify()));
+            .push(cx.observe(&this.state, |this, state, cx| {
+                let running_for = state.read(cx).job().map(|job| job.elapsed());
+                this.terminal
+                    .update(cx, |terminal, cx| terminal.watch(running_for, cx));
+                cx.notify();
+            }));
+        // Whether the terminal takes its place under the page is its own to say.
+        this.subscriptions
+            .push(cx.observe(&this.terminal, |_, _, cx| cx.notify()));
         this.subscriptions.push(cx.subscribe_in(
             &this.state,
             window,
@@ -170,14 +196,23 @@ impl Workbench {
     /// Shows what the state reports: how a command ended, or how a change went.
     fn react(&mut self, event: &Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            Event::JobEnded(Outcome::Done(message)) => {
-                window.push_notification(Notification::success(message.clone()), cx);
-            }
-            Event::JobEnded(Outcome::Cancelled(subject)) => {
-                window.push_notification(Notification::warning(format!("已取消：{subject}")), cx);
-            }
-            Event::JobEnded(Outcome::Failed { message, output }) => {
-                show_failure(window, cx, message, output);
+            Event::JobEnded(outcome) => {
+                self.terminal
+                    .update(cx, |terminal, cx| terminal.job_ended(outcome, cx));
+                match outcome {
+                    Outcome::Done(message) => {
+                        window.push_notification(Notification::success(message.clone()), cx);
+                    }
+                    Outcome::Cancelled(subject) => {
+                        window.push_notification(
+                            Notification::warning(format!("已取消：{subject}")),
+                            cx,
+                        );
+                    }
+                    Outcome::Failed { message, output } => {
+                        show_failure(window, cx, message, output);
+                    }
+                }
             }
             Event::Notice { message, error } => {
                 let note = if *error {
@@ -299,6 +334,7 @@ impl Workbench {
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
+        let terminal_open = self.terminal.read(cx).is_open();
         let mut bar = StatusBar::new();
 
         // Without a configuration file nothing replaces the crates.io index.
@@ -344,18 +380,25 @@ impl Workbench {
                 .left(registry_tag(registry).small().child(registry.label()));
         }
         if let Some(job) = state.job() {
+            let title = job.title();
+            let elapsed = format_elapsed(job.elapsed());
             // The newest line is the progress: whatever rustup or cargo is writing right now.
             let latest = job
-                .output
+                .output()
                 .last()
                 .cloned()
                 .unwrap_or_else(|| "正在启动…".to_string());
             bar = bar
                 .right(Spinner::new().xsmall())
-                .right(job.title.clone())
+                .right(ellipsis(title).max_w(px(220.)))
+                .right(
+                    div()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .child(elapsed),
+                )
                 .right(
                     ellipsis(latest)
-                        .max_w(px(420.))
+                        .max_w(px(260.))
                         .text_color(cx.theme().muted_foreground),
                 )
                 .right(
@@ -372,7 +415,25 @@ impl Workbench {
                 .right(Spinner::new().xsmall())
                 .right(format!("正在{}…", tasks.join("、")));
         }
-        bar
+        bar.right(
+            Button::new("toggle-terminal")
+                .ghost()
+                .small()
+                .icon(Icon::new(if terminal_open {
+                    IconName::PanelBottom
+                } else {
+                    IconName::PanelBottomOpen
+                }))
+                .selected(terminal_open)
+                .tooltip(if terminal_open {
+                    "隐藏终端"
+                } else {
+                    "显示终端"
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.terminal.update(cx, |terminal, cx| terminal.toggle(cx))
+                })),
+        )
     }
 }
 
@@ -434,14 +495,195 @@ impl Render for Workbench {
             Page::Config => self.config.clone().into_any_element(),
         };
 
+        let terminal_open = self.terminal.read(cx).is_open();
         h_flex().size_full().child(self.render_sidebar(cx)).child(
             v_flex()
                 .flex_1()
                 .min_w_0()
                 .h_full()
                 .child(self.render_top_bar(cx))
-                .child(div().flex_1().min_h_0().child(page))
+                .child(
+                    // The page and the terminal share this space; the line between them is dragged.
+                    div().flex_1().min_h_0().child(
+                        v_resizable("workspace")
+                            .child(resizable_panel().child(page))
+                            .child(
+                                // Fixed, so that it opens and stays as high as asked: the page takes what is left.
+                                resizable_panel()
+                                    .size(TERMINAL_HEIGHT)
+                                    .fixed()
+                                    .visible(terminal_open)
+                                    .child(self.terminal.clone()),
+                            ),
+                    ),
+                )
                 .child(self.render_status_bar(cx)),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{
+        AnyWindowHandle, App, Bounds, Entity, Pixels, Point, TestAppContext, Window, WindowBounds,
+        WindowOptions, point, px, size, test::TestWindowExt,
+    };
+
+    use super::*;
+    use state::LogLine;
+
+    /// The window around a state that holds only `log`, in a window of its own.
+    fn open(cx: &mut TestAppContext, log: Vec<LogLine>) -> (AnyWindowHandle, Entity<Workbench>) {
+        cx.update(|cx| {
+            let bounds = Bounds {
+                origin: Point::default(),
+                size: size(px(900.), px(640.)),
+            };
+            let state = cx.new(|_| RustState::with_log(log));
+            let (window, workbench) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| Workbench::around(state.clone(), window, cx)),
+            )
+            .expect("to open a window");
+            (window, workbench)
+        })
+    }
+
+    /// Where the terminal's lines show once a frame is drawn, if the terminal shows.
+    fn terminal_body(window: &mut Window, cx: &mut App) -> Option<Bounds<Pixels>> {
+        window.render_frame(cx);
+        window.try_find("terminal-log").map(|found| found.bounds())
+    }
+
+    #[gpui_kit::test]
+    fn the_terminal_shows_under_the_page_when_asked_for_and_leaves_its_space_to_it_again(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (window, _workbench) = open(cx, vec![LogLine::Output("    Finished".into())]);
+        cx.run_until_parked();
+
+        // Hidden, the page has the whole space.
+        window
+            .update(cx, |_, window, cx| {
+                assert!(terminal_body(window, cx).is_none())
+            })
+            .unwrap();
+        window
+            .update(cx, |_, window, cx| window.click("toggle-terminal", cx))
+            .unwrap();
+        let (body, status_bar) = window
+            .update(cx, |_, window, cx| {
+                let body = terminal_body(window, cx).expect("the terminal shows");
+                (body, window.find("toggle-terminal").bounds())
+            })
+            .unwrap();
+        // It opens this high, with nothing between it and the status bar.
+        let header = px(36.);
+        assert!(
+            (TERMINAL_HEIGHT - header - px(2.)..=TERMINAL_HEIGHT - header + px(2.))
+                .contains(&body.size.height)
+        );
+        assert!(body.bottom() <= status_bar.top());
+
+        // The line between the page and the terminal is dragged to give one of them more room.
+        let divider = point(body.center().x, body.top() - header);
+        window
+            .update(cx, |_, window, cx| {
+                window.drag(divider, divider - point(px(0.), px(100.)), cx)
+            })
+            .unwrap();
+        let taller = window
+            .update(cx, |_, window, cx| {
+                terminal_body(window, cx).expect("the terminal still shows")
+            })
+            .unwrap();
+        assert!(taller.size.height > body.size.height + px(80.));
+        assert_eq!(taller.bottom(), body.bottom());
+
+        // Asked away, the page has the whole space again.
+        window
+            .update(cx, |_, window, cx| window.click("toggle-terminal", cx))
+            .unwrap();
+        window
+            .update(cx, |_, window, cx| {
+                assert!(terminal_body(window, cx).is_none())
+            })
+            .unwrap();
+    }
+}
+
+/// For the tests: an installation that is nobody's.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::path::{Path, PathBuf};
+
+    use crate::core::env::RustPaths;
+    use crate::core::{CrateSource, Dir, InstalledCrate, Snapshot, Toolchain, ToolchainSet};
+
+    /// A directory that plays a Rust installation, a new one every time: the one toolchain it
+    /// holds has a `bin/cargo` that keeps whatever it is asked for waiting.
+    #[cfg(unix)]
+    pub fn fake_installation() -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        let home = std::env::temp_dir().join(format!(
+            "rsup-test-{}-{}",
+            std::process::id(),
+            MADE.fetch_add(1, Relaxed)
+        ));
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&bin).expect("to make the directories of the fake toolchain");
+        let cargo = bin.join("cargo");
+        std::fs::write(&cargo, "#!/bin/sh\nexec sleep 30\n").expect("to write the fake cargo");
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755))
+            .expect("to make the fake cargo runnable");
+        home
+    }
+
+    /// What is read of an installation whose one toolchain is the fake one in `home`: the crates
+    /// given as `(name, version)`, all from crates.io.
+    pub fn snapshot_of(home: &Path, crates: &[(&str, &str)]) -> Snapshot {
+        let dir = |path: PathBuf| Dir {
+            path,
+            from_env: false,
+        };
+        // Cargo is started in its home, as it always is.
+        std::fs::create_dir_all(home.join("cargo")).expect("to make the directory of the fake one");
+        Snapshot {
+            paths: RustPaths {
+                rustup_home: dir(home.join("rustup")),
+                cargo_home: dir(home.join("cargo")),
+            },
+            rustup_program: PathBuf::new(),
+            rustup: None,
+            host_triple: None,
+            toolchains: Ok(ToolchainSet {
+                toolchains: vec![Toolchain {
+                    name: "stable".into(),
+                    path: home.to_path_buf(),
+                    compiler: None,
+                    is_default: true,
+                    overrides: Vec::new(),
+                }],
+            }),
+            crates: Ok(crates
+                .iter()
+                .map(|(name, version)| InstalledCrate {
+                    name: name.to_string(),
+                    version: version.to_string(),
+                    bins: vec![name.to_string()],
+                    source: CrateSource::Registry("https://index.crates.io/".into()),
+                    options: Default::default(),
+                })
+                .collect()),
+            config: Ok(None),
+        }
     }
 }
