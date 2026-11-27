@@ -1,0 +1,134 @@
+//! Small pieces more than one page is built from.
+
+use gpui_kit::{
+    AnyElement, App, Div, ElementId, SharedString, Stateful,
+    component::{
+        ActiveTheme, Icon, IconName, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
+        group_box::GroupBox,
+        h_flex,
+        scroll::{Scrollable, ScrollableElement as _},
+        spinner::Spinner,
+        tag::Tag,
+        v_flex,
+    },
+    div,
+    prelude::*,
+    px,
+};
+
+use crate::core::RegistrySource;
+
+/// A tag colored by how the registry source was recognised: a known mirror, a custom one, or a
+/// configuration file that does not parse.
+pub fn registry_tag(source: &RegistrySource) -> Tag {
+    match source {
+        RegistrySource::Official => Tag::secondary(),
+        RegistrySource::Mirror(_) => Tag::success(),
+        RegistrySource::Custom { .. } => Tag::info(),
+        RegistrySource::Invalid(_) => Tag::danger(),
+    }
+}
+
+/// A page body: a column that scrolls once it outgrows the window.
+pub fn page(id: &'static str) -> Scrollable<Stateful<Div>> {
+    v_flex().id(id).size_full().overflow_y_scrollbar()
+}
+
+/// The column inside a page, kept to a width that stays comfortable to read.
+pub fn page_body() -> Div {
+    v_flex().w_full().max_w(px(880.)).p_6().gap_6()
+}
+
+/// A titled block of a page.
+pub fn section(title: &'static str, content: impl IntoElement) -> impl IntoElement {
+    GroupBox::new().title(title).child(content)
+}
+
+/// What a page shows while its data is still being read.
+pub fn loading(cx: &App) -> AnyElement {
+    centered(
+        h_flex()
+            .gap_2()
+            .child(Spinner::new().small())
+            .child("正在读取…"),
+        cx,
+    )
+}
+
+/// Why a part of the installation could not be read.
+pub fn failure(message: &str) -> AnyElement {
+    empty_state(IconName::TriangleAlert, "读取失败", message.to_string()).into_any_element()
+}
+
+/// A page with nothing to show yet: an icon, a title and an explanation, with room for actions.
+pub fn empty_state(
+    icon: IconName,
+    title: &'static str,
+    description: impl Into<SharedString>,
+) -> Empty {
+    Empty::new().size_full().header(
+        EmptyHeader::new()
+            .media(
+                EmptyMedia::new()
+                    .with_variant(EmptyMediaVariant::Icon)
+                    .child(Icon::new(icon)),
+            )
+            .title(EmptyTitle::new().child(title))
+            .description(EmptyDescription::new().child(description.into())),
+    )
+}
+
+/// Text in the monospace font on a muted background, cut short with an ellipsis when too long.
+/// Fills the width it is given.
+pub fn code(text: impl Into<SharedString>, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .flex_1()
+        .min_w_0()
+        .px_2()
+        .py_0p5()
+        .rounded(theme.radius / 2.)
+        .bg(theme.muted)
+        .font_family(theme.mono_font_family.clone())
+        .text_sm()
+        .text_color(theme.foreground)
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis()
+        .child(text.into())
+}
+
+/// A button that shows a path in the system's file manager.
+pub fn reveal_button(id: impl Into<ElementId>, path: &std::path::Path) -> Button {
+    let path = path.to_path_buf();
+    Button::new(id)
+        .ghost()
+        .xsmall()
+        .icon(Icon::new(IconName::FolderOpen))
+        .tooltip("在文件管理器中显示")
+        .on_click(move |_, _, cx| cx.reveal_path(&path))
+}
+
+/// Text cut short with an ellipsis when it does not fit.
+pub fn ellipsis(text: impl Into<SharedString>) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis()
+        .child(text.into())
+}
+
+/// Content alone in the middle of the page, in the muted color.
+fn centered(content: impl IntoElement, cx: &App) -> AnyElement {
+    h_flex()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .text_color(cx.theme().muted_foreground)
+        .child(content)
+        .into_any_element()
+}

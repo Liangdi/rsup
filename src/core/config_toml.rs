@@ -1,0 +1,859 @@
+//! Cargo's user-level configuration: `$CARGO_HOME/config.toml`.
+
+use std::{
+    fs, io,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+use toml::Value;
+use toml_edit::{DocumentMut, Item, Table, TableLike};
+use url::Url;
+
+/// A registry mirror rsup recognises by its host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mirror {
+    Rsproxy,
+    Ustc,
+    Tuna,
+}
+
+impl Mirror {
+    pub const ALL: [Mirror; 3] = [Mirror::Rsproxy, Mirror::Ustc, Mirror::Tuna];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rsproxy => "字节 RsProxy",
+            Self::Ustc => "中科大 USTC",
+            Self::Tuna => "清华 TUNA",
+        }
+    }
+
+    fn host(self) -> &'static str {
+        match self {
+            Self::Rsproxy => "rsproxy.cn",
+            Self::Ustc => "mirrors.ustc.edu.cn",
+            Self::Tuna => "mirrors.tuna.tsinghua.edu.cn",
+        }
+    }
+
+    fn by_host(host: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mirror| mirror.host() == host)
+    }
+
+    /// The name rsup gives the mirror's `[source.<name>]` table, and the sparse index it serves.
+    fn source(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Rsproxy => ("rsproxy-sparse", "sparse+https://rsproxy.cn/index/"),
+            Self::Ustc => (
+                "ustc",
+                "sparse+https://mirrors.ustc.edu.cn/crates.io-index/",
+            ),
+            Self::Tuna => (
+                "tuna",
+                "sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/",
+            ),
+        }
+    }
+}
+
+/// The index crates are downloaded from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegistrySource {
+    Official,
+    Mirror(Mirror),
+    /// A `replace-with` source rsup does not recognise: its name in the configuration and its
+    /// index URL, when it has one.
+    Custom {
+        name: String,
+        url: String,
+    },
+    /// The configuration is not valid TOML; this is the parser's message.
+    Invalid(String),
+}
+
+impl RegistrySource {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Official => "官方默认源".to_string(),
+            Self::Mirror(mirror) => mirror.label().to_string(),
+            Self::Custom { name, url } if url.is_empty() => format!("自定义源（{name}）"),
+            Self::Custom { name, url } => format!("自定义源（{name} · {url}）"),
+            Self::Invalid(_) => "配置文件语法错误".to_string(),
+        }
+    }
+}
+
+/// The user-level Cargo configuration file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CargoConfig {
+    pub path: PathBuf,
+    /// Set when the file is the legacy, extension-less `config` rather than `config.toml`.
+    pub legacy: bool,
+    pub content: String,
+    pub registry: RegistrySource,
+}
+
+/// Where the configuration is read from and created: `config.toml` in the Cargo home.
+pub fn config_path(cargo_home: &Path) -> PathBuf {
+    cargo_home.join("config.toml")
+}
+
+/// Reads the configuration file, `config.toml` first and then the legacy `config`.
+///
+/// `Ok(None)` means neither file exists.
+pub fn load(cargo_home: &Path) -> io::Result<Option<CargoConfig>> {
+    let path = config_path(cargo_home);
+    if path.is_file() {
+        return read(&path, false).map(Some);
+    }
+    let legacy = cargo_home.join("config");
+    if legacy.is_file() {
+        return read(&legacy, true).map(Some);
+    }
+    Ok(None)
+}
+
+fn read(path: &Path, legacy: bool) -> io::Result<CargoConfig> {
+    let content = fs::read_to_string(path)?;
+    Ok(analyze(path, legacy, content))
+}
+
+/// Interprets the text of a configuration file.
+pub fn analyze(path: &Path, legacy: bool, content: String) -> CargoConfig {
+    let registry = match content.parse::<toml::Table>() {
+        Ok(table) => detect_registry(&table),
+        Err(error) => RegistrySource::Invalid(error.to_string()),
+    };
+    CargoConfig {
+        path: path.to_path_buf(),
+        legacy,
+        content,
+        registry,
+    }
+}
+
+/// Works out which index stands in for crates.io, the way cargo resolves
+/// `[source.crates-io] replace-with`.
+pub fn detect_registry(table: &toml::Table) -> RegistrySource {
+    let source = |name: &str| {
+        table
+            .get("source")
+            .and_then(|sources| sources.get(name))
+            .and_then(Value::as_table)
+    };
+    let Some(replacement) = source("crates-io")
+        .and_then(|crates_io| crates_io.get("replace-with"))
+        .and_then(Value::as_str)
+    else {
+        return RegistrySource::Official;
+    };
+    // A mirror serves either a sparse index (`registry = "sparse+…"`) or a git one (`git = "…"`).
+    let url = source(replacement).and_then(|mirror| {
+        ["registry", "git"]
+            .into_iter()
+            .find_map(|key| mirror.get(key))
+            .and_then(Value::as_str)
+    });
+    let Some(url) = url else {
+        return RegistrySource::Custom {
+            name: replacement.to_string(),
+            url: String::new(),
+        };
+    };
+    match mirror_serving(url) {
+        Some(mirror) => RegistrySource::Mirror(mirror),
+        None => RegistrySource::Custom {
+            name: replacement.to_string(),
+            url: url.strip_prefix("sparse+").unwrap_or(url).to_string(),
+        },
+    }
+}
+
+/// The mirror an index URL points at, recognised by its host.
+fn mirror_serving(url: &str) -> Option<Mirror> {
+    let url = url.strip_prefix("sparse+").unwrap_or(url);
+    Url::parse(url).ok()?.host_str().and_then(Mirror::by_host)
+}
+
+/// What [`create_initial`] writes: comments only, so the file is valid TOML and changes nothing.
+pub const INITIAL_CONTENT: &str = "# Cargo 用户级配置。\n# 可配置的字段见 https://doc.rust-lang.org/cargo/reference/config.html\n";
+
+/// Creates a `config.toml` holding only [`INITIAL_CONTENT`].
+///
+/// Fails when the file already exists rather than overwriting it.
+pub fn create_initial(cargo_home: &Path) -> io::Result<CargoConfig> {
+    let path = config_path(cargo_home);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    file.write_all(INITIAL_CONTENT.as_bytes())?;
+    read(&path, false)
+}
+
+/// Which index stands in for crates.io, as the mirror menu offers the choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    /// Nothing stands in for crates.io.
+    Official,
+    Mirror(Mirror),
+}
+
+impl Choice {
+    /// The menu, the official index first.
+    pub const ALL: [Choice; 4] = [
+        Choice::Official,
+        Choice::Mirror(Mirror::Rsproxy),
+        Choice::Mirror(Mirror::Ustc),
+        Choice::Mirror(Mirror::Tuna),
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Official => "官方默认源",
+            Self::Mirror(mirror) => mirror.label(),
+        }
+    }
+
+    /// The menu entry a configuration already uses, when it is one of them.
+    pub fn of(registry: &RegistrySource) -> Option<Self> {
+        match registry {
+            RegistrySource::Official => Some(Self::Official),
+            RegistrySource::Mirror(mirror) => Some(Self::Mirror(*mirror)),
+            RegistrySource::Custom { .. } | RegistrySource::Invalid(_) => None,
+        }
+    }
+}
+
+/// A configuration file as just written, and where its previous version was kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Written {
+    pub config: CargoConfig,
+    /// `None` when the file did not exist before.
+    pub backup: Option<PathBuf>,
+}
+
+/// Switches which index stands in for crates.io and returns the file as it is now.
+pub fn switch_registry(cargo_home: &Path, choice: Choice) -> io::Result<Written> {
+    let path = writable_path(cargo_home);
+    let current = match fs::read_to_string(&path) {
+        Ok(current) => current,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error),
+    };
+    let content = replace_registry(&current, choice)
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+    store(&path, path != config_path(cargo_home), content)
+}
+
+/// Replaces the configuration file with `content`, which has to be valid TOML.
+pub fn save(cargo_home: &Path, content: &str) -> io::Result<Written> {
+    let path = writable_path(cargo_home);
+    store(&path, path != config_path(cargo_home), content.to_string())
+}
+
+/// Says why `content` is not TOML cargo could read, when it is not.
+pub fn validate(content: &str) -> Result<(), String> {
+    content
+        .parse::<toml::Table>()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// Checks that `content` is valid TOML, writes it over the file at `path` and interprets it.
+fn store(path: &Path, legacy: bool, content: String) -> io::Result<Written> {
+    validate(&content).map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+    let backup = write_over(path, &content)?;
+    Ok(Written {
+        config: analyze(path, legacy, content),
+        backup,
+    })
+}
+
+/// Points `[source.crates-io]` at `choice`, leaving every other byte of `content` as it is.
+pub fn replace_registry(content: &str, choice: Choice) -> Result<String, String> {
+    let mut document = content
+        .parse::<DocumentMut>()
+        .map_err(|error| error.to_string())?;
+    let root = document.as_table_mut();
+    let sources = root
+        .entry("source")
+        .or_insert_with(|| {
+            let mut table = Table::new();
+            // A table that only holds subtables goes without a header of its own.
+            table.set_implicit(true);
+            Item::Table(table)
+        })
+        .as_table_like_mut()
+        .ok_or("`source` 在配置中不是一个表")?;
+
+    match choice {
+        Choice::Official => {
+            table(sources, "crates-io")?.remove("replace-with");
+        }
+        Choice::Mirror(mirror) => {
+            let (name, index) = mirror.source();
+            set_string(table(sources, name)?, "registry", index);
+            set_string(table(sources, "crates-io")?, "replace-with", name);
+        }
+    }
+    Ok(document.to_string())
+}
+
+/// The table called `name` inside `parent`, created when it is missing.
+fn table<'a>(parent: &'a mut dyn TableLike, name: &str) -> Result<&'a mut dyn TableLike, String> {
+    parent
+        .entry(name)
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_like_mut()
+        .ok_or_else(|| format!("`source.{name}` 在配置中不是一个表"))
+}
+
+/// Sets the string at `key` in `table`, keeping the comments a value there already carries, and
+/// leaving it alone when it already says `text`.
+fn set_string(table: &mut dyn TableLike, key: &str, text: &str) {
+    if table.get(key).and_then(Item::as_str) == Some(text) {
+        return;
+    }
+    let mut new = toml_edit::Value::from(text);
+    if let Some(decor) = table
+        .get(key)
+        .and_then(Item::as_value)
+        .map(|old| old.decor().clone())
+    {
+        *new.decor_mut() = decor;
+    }
+    table.insert(key, Item::Value(new));
+}
+
+/// The file to change: the one cargo reads, which is the legacy `config` only while there is no
+/// `config.toml`.
+fn writable_path(cargo_home: &Path) -> PathBuf {
+    let path = config_path(cargo_home);
+    if path.is_file() {
+        return path;
+    }
+    let legacy = cargo_home.join("config");
+    if legacy.is_file() { legacy } else { path }
+}
+
+/// Where the previous version of the file at `path` is kept.
+fn backup_of(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".bak");
+    path.with_file_name(name)
+}
+
+/// Writes `content` over the file at `path`, after copying what was there to `config.toml.bak`.
+fn write_over(path: &Path, content: &str) -> io::Result<Option<PathBuf>> {
+    let backup = if path.is_file() {
+        let backup = backup_of(path);
+        fs::copy(path, &backup)?;
+        Some(backup)
+    } else {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        None
+    };
+    // Written beside the file and moved into place, so an interrupted write cannot leave half a
+    // configuration behind.
+    let temporary = path.with_extension(format!("rsup-{}", std::process::id()));
+    fs::write(&temporary, content)?;
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    Ok(backup)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn custom(name: &str, url: &str) -> RegistrySource {
+        RegistrySource::Custom {
+            name: name.to_string(),
+            url: url.to_string(),
+        }
+    }
+
+    fn registry_of(config: &str) -> RegistrySource {
+        detect_registry(&config.parse::<toml::Table>().unwrap())
+    }
+
+    #[test]
+    fn only_toml_cargo_could_read_passes_as_a_file_to_save() {
+        assert_eq!(validate(""), Ok(()));
+        assert_eq!(
+            validate("[source.crates-io]\nreplace-with = 'tuna' # kept\n"),
+            Ok(())
+        );
+
+        let error = validate("[build\ntarget-dir = \"out\"\n").unwrap_err();
+        assert!(error.contains("TOML parse error"), "{error}");
+    }
+
+    #[test]
+    fn without_source_replacement_crates_come_from_the_official_index() {
+        assert_eq!(registry_of(""), RegistrySource::Official);
+        assert_eq!(
+            registry_of("[net]\noffline = true\n"),
+            RegistrySource::Official
+        );
+        assert_eq!(
+            registry_of(
+                "[source.rsproxy-sparse]\nregistry = \"sparse+https://rsproxy.cn/index/\"\n"
+            ),
+            RegistrySource::Official
+        );
+    }
+
+    #[test]
+    fn a_sparse_index_on_a_known_host_is_that_mirror() {
+        let config = r#"
+[source.crates-io]
+replace-with = 'rsproxy-sparse'
+[source.rsproxy-sparse]
+registry = "sparse+https://rsproxy.cn/index/"
+"#;
+        assert_eq!(registry_of(config), RegistrySource::Mirror(Mirror::Rsproxy));
+
+        let config = r#"
+[source.crates-io]
+replace-with = "ustc"
+[source.ustc]
+registry = "sparse+https://mirrors.ustc.edu.cn/crates.io-index/"
+"#;
+        assert_eq!(registry_of(config), RegistrySource::Mirror(Mirror::Ustc));
+    }
+
+    #[test]
+    fn a_git_index_on_a_known_host_is_that_mirror() {
+        let config = r#"
+[source.crates-io]
+replace-with = "tuna"
+[source.tuna]
+git = "https://mirrors.tuna.tsinghua.edu.cn/git/crates.io-index.git"
+"#;
+        assert_eq!(registry_of(config), RegistrySource::Mirror(Mirror::Tuna));
+    }
+
+    #[test]
+    fn an_unrecognised_index_is_a_custom_source() {
+        let config = r#"
+[source.crates-io]
+replace-with = "aliyun"
+[source.aliyun]
+registry = "sparse+https://mirrors.aliyun.com/crates.io-index/"
+"#;
+        assert_eq!(
+            registry_of(config),
+            custom("aliyun", "https://mirrors.aliyun.com/crates.io-index/")
+        );
+    }
+
+    #[test]
+    fn a_lookalike_host_is_not_a_known_mirror() {
+        let config = r#"
+[source.crates-io]
+replace-with = "lookalike"
+[source.lookalike]
+registry = "sparse+https://rsproxy.cn.example.com/index/"
+"#;
+        assert_eq!(
+            registry_of(config),
+            custom("lookalike", "https://rsproxy.cn.example.com/index/")
+        );
+    }
+
+    #[test]
+    fn a_replacement_without_an_index_url_keeps_its_name() {
+        let config = r#"
+[source.crates-io]
+replace-with = "offline"
+[source.offline]
+local-registry = "/srv/crates"
+"#;
+        assert_eq!(registry_of(config), custom("offline", ""));
+    }
+
+    #[test]
+    fn a_replacement_that_is_never_defined_keeps_its_name() {
+        assert_eq!(
+            registry_of("[source.crates-io]\nreplace-with = \"gone\"\n"),
+            custom("gone", "")
+        );
+    }
+
+    #[test]
+    fn a_wrongly_typed_replacement_counts_as_official() {
+        assert_eq!(
+            registry_of("[source.crates-io]\nreplace-with = 3\n"),
+            RegistrySource::Official
+        );
+    }
+
+    #[test]
+    fn other_configuration_beside_the_mirror_survives_the_analysis() {
+        let config = r#"
+# user comment
+[http]
+proxy = "http://127.0.0.1:7890"
+
+[source.crates-io]
+replace-with = 'rsproxy-sparse'
+
+[source.rsproxy-sparse]
+registry = "sparse+https://rsproxy.cn/index/"
+"#;
+        let parsed = analyze(
+            Path::new("/srv/cargo/config.toml"),
+            false,
+            config.to_string(),
+        );
+
+        assert_eq!(parsed.registry, RegistrySource::Mirror(Mirror::Rsproxy));
+        assert_eq!(parsed.content, config);
+        assert!(!parsed.legacy);
+    }
+
+    #[test]
+    fn invalid_toml_is_reported_in_place_of_a_registry() {
+        let parsed = analyze(
+            Path::new("/srv/cargo/config.toml"),
+            false,
+            "[source\n".to_string(),
+        );
+
+        let RegistrySource::Invalid(message) = &parsed.registry else {
+            panic!(
+                "expected an invalid configuration, got {:?}",
+                parsed.registry
+            )
+        };
+        assert_eq!(parsed.content, "[source\n");
+        assert_eq!(parsed.registry.label(), "配置文件语法错误");
+        assert!(!message.is_empty());
+    }
+
+    #[test]
+    fn labels_name_every_source() {
+        assert_eq!(RegistrySource::Official.label(), "官方默认源");
+        assert_eq!(RegistrySource::Mirror(Mirror::Tuna).label(), "清华 TUNA");
+        assert_eq!(custom("aliyun", "").label(), "自定义源（aliyun）");
+        assert_eq!(
+            custom("aliyun", "https://mirrors.aliyun.com/crates.io-index/").label(),
+            "自定义源（aliyun · https://mirrors.aliyun.com/crates.io-index/）"
+        );
+    }
+
+    fn temp_cargo_home(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("rsup-config-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn without_either_file_there_is_no_configuration() {
+        let cargo_home = temp_cargo_home("missing");
+
+        assert_eq!(load(&cargo_home).unwrap(), None);
+
+        fs::remove_dir_all(cargo_home).unwrap();
+    }
+
+    #[test]
+    fn config_toml_wins_over_the_legacy_config() {
+        let cargo_home = temp_cargo_home("both");
+        fs::write(config_path(&cargo_home), "").unwrap();
+        fs::write(cargo_home.join("config"), "[source.crates-io]\n").unwrap();
+
+        let loaded = load(&cargo_home).unwrap().unwrap();
+
+        assert_eq!(loaded.path, config_path(&cargo_home));
+        assert!(!loaded.legacy);
+
+        fs::remove_dir_all(cargo_home).unwrap();
+    }
+
+    #[test]
+    fn the_legacy_config_is_still_read() {
+        let cargo_home = temp_cargo_home("legacy");
+        fs::write(cargo_home.join("config"), "").unwrap();
+
+        let loaded = load(&cargo_home).unwrap().unwrap();
+
+        assert_eq!(loaded.path, cargo_home.join("config"));
+        assert!(loaded.legacy);
+
+        fs::remove_dir_all(cargo_home).unwrap();
+    }
+
+    #[test]
+    fn creating_the_initial_file_never_replaces_an_existing_one() {
+        let cargo_home = temp_cargo_home("create");
+        // The Cargo home itself may not exist yet on a machine without cargo.
+        fs::remove_dir_all(&cargo_home).unwrap();
+
+        let created = create_initial(&cargo_home).unwrap();
+        assert_eq!(created.path, config_path(&cargo_home));
+        assert_eq!(created.content, INITIAL_CONTENT);
+        assert_eq!(created.registry, RegistrySource::Official);
+
+        fs::write(config_path(&cargo_home), "[build]\njobs = 2\n").unwrap();
+        assert!(create_initial(&cargo_home).is_err());
+        assert_eq!(
+            fs::read_to_string(config_path(&cargo_home)).unwrap(),
+            "[build]\njobs = 2\n"
+        );
+
+        fs::remove_dir_all(cargo_home).unwrap();
+    }
+
+    /// A configuration with comments, other sections and a mirror rsup does not know.
+    const DOCUMENTED: &str = r#"# 下载设置
+[net]
+git-fetch-with-cli = true # 走 git
+
+[source.crates-io]
+replace-with = 'aliyun' # 阿里云
+
+[source.aliyun]
+registry = "sparse+https://mirrors.aliyun.com/crates.io-index/"
+
+# 编译设置
+[build]
+jobs = 4
+
+[target.aarch64-apple-darwin]
+linker = "ld"
+"#;
+
+    const TUNA_TABLE: &str = "\n[source.tuna]\nregistry = \"sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/\"\n";
+
+    #[test]
+    fn switching_to_a_mirror_touches_the_replacement_and_adds_the_mirrors_table() {
+        let switched = replace_registry(DOCUMENTED, Choice::Mirror(Mirror::Tuna)).unwrap();
+
+        // The new table goes with the other `[source.*]` tables.
+        assert_eq!(
+            switched,
+            DOCUMENTED
+                .replacen(
+                    "replace-with = 'aliyun' # 阿里云",
+                    "replace-with = \"tuna\" # 阿里云",
+                    1,
+                )
+                .replacen(
+                    "crates.io-index/\"\n",
+                    &format!("crates.io-index/\"\n{TUNA_TABLE}"),
+                    1,
+                )
+        );
+        assert_eq!(registry_of(&switched), RegistrySource::Mirror(Mirror::Tuna));
+    }
+
+    #[test]
+    fn a_mirror_that_is_already_in_use_leaves_the_file_as_it_is() {
+        let once = replace_registry(DOCUMENTED, Choice::Mirror(Mirror::Tuna)).unwrap();
+
+        assert_eq!(
+            replace_registry(&once, Choice::Mirror(Mirror::Tuna)).unwrap(),
+            once
+        );
+    }
+
+    #[test]
+    fn a_mirror_that_is_already_defined_keeps_its_own_definition() {
+        let existing = "[source.crates-io]\nreplace-with = 'x'\n[source.rsproxy-sparse] # 字节\nregistry = \"sparse+https://rsproxy.cn/index/\" # 稀疏索引\n";
+
+        let switched = replace_registry(existing, Choice::Mirror(Mirror::Rsproxy)).unwrap();
+
+        assert_eq!(
+            switched,
+            existing.replace("replace-with = 'x'", "replace-with = \"rsproxy-sparse\"")
+        );
+    }
+
+    #[test]
+    fn choosing_the_official_source_removes_only_the_replacement() {
+        let switched = replace_registry(DOCUMENTED, Choice::Official).unwrap();
+
+        assert_eq!(
+            switched,
+            DOCUMENTED.replace("replace-with = 'aliyun' # 阿里云\n", "")
+        );
+        assert_eq!(registry_of(&switched), RegistrySource::Official);
+        // Nothing to remove: the text stays as it is.
+        assert_eq!(
+            replace_registry(&switched, Choice::Official).unwrap(),
+            switched
+        );
+    }
+
+    #[test]
+    fn a_configuration_without_sources_gains_both_tables() {
+        let switched =
+            replace_registry("[build]\njobs = 2\n", Choice::Mirror(Mirror::Ustc)).unwrap();
+
+        assert!(switched.starts_with("[build]\njobs = 2\n"));
+        // The `[source]` table only holds the two subtables, so it gets no header of its own.
+        assert!(!switched.contains("[source]\n"));
+        assert!(switched.contains("[source.crates-io]\n"));
+        assert!(switched.contains("[source.ustc]\n"));
+        assert_eq!(registry_of(&switched), RegistrySource::Mirror(Mirror::Ustc));
+    }
+
+    #[test]
+    fn sources_written_as_inline_tables_can_be_switched_too() {
+        let switched = replace_registry(
+            "source = { crates-io = { replace-with = \"old\" } }\n",
+            Choice::Mirror(Mirror::Rsproxy),
+        )
+        .unwrap();
+
+        assert_eq!(
+            registry_of(&switched),
+            RegistrySource::Mirror(Mirror::Rsproxy)
+        );
+    }
+
+    #[test]
+    fn text_that_is_not_valid_toml_is_refused() {
+        for content in ["[build\n", "source = \"x\"\n", "source = [1]\n"] {
+            assert!(
+                replace_registry(content, Choice::Mirror(Mirror::Tuna)).is_err(),
+                "{content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn switching_backs_up_the_file_and_reports_what_changed() {
+        let home = temp_cargo_home("switch-backup");
+        let path = config_path(&home);
+        fs::create_dir_all(&home).unwrap();
+        fs::write(&path, DOCUMENTED).unwrap();
+
+        let written = switch_registry(&home, Choice::Mirror(Mirror::Rsproxy)).unwrap();
+
+        assert_eq!(
+            written.backup.as_deref(),
+            Some(path.with_file_name("config.toml.bak").as_path())
+        );
+        assert_eq!(
+            fs::read_to_string(&written.backup.unwrap()).unwrap(),
+            DOCUMENTED
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            replace_registry(DOCUMENTED, Choice::Mirror(Mirror::Rsproxy)).unwrap()
+        );
+        assert_eq!(
+            written.config.registry,
+            RegistrySource::Mirror(Mirror::Rsproxy)
+        );
+        assert!(!written.config.legacy);
+
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn without_a_configuration_file_switching_creates_one() {
+        let home = temp_cargo_home("switch-create");
+
+        let written = switch_registry(&home, Choice::Mirror(Mirror::Tuna)).unwrap();
+
+        assert_eq!(written.backup, None);
+        assert_eq!(written.config.path, config_path(&home));
+        assert_eq!(
+            written.config.registry,
+            RegistrySource::Mirror(Mirror::Tuna)
+        );
+        assert!(!written.config.legacy);
+
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn while_only_the_legacy_config_exists_that_is_the_file_that_changes() {
+        let home = temp_cargo_home("switch-legacy");
+        let legacy = home.join("config");
+        fs::write(&legacy, DOCUMENTED).unwrap();
+
+        let written = switch_registry(&home, Choice::Mirror(Mirror::Tuna)).unwrap();
+
+        assert_eq!(written.config.path, legacy);
+        assert!(written.config.legacy);
+        assert_eq!(
+            written.backup.as_deref(),
+            Some(home.join("config.bak").as_path())
+        );
+        assert!(!config_path(&home).exists());
+
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn an_invalid_file_is_left_along_with_everything_beside_it() {
+        let home = temp_cargo_home("switch-invalid");
+        let path = config_path(&home);
+        fs::write(&path, "[build\n").unwrap();
+
+        let error = switch_registry(&home, Choice::Mirror(Mirror::Tuna)).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[build\n");
+        assert_eq!(fs::read_dir(&home).unwrap().count(), 1);
+
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn saving_accepts_only_valid_toml_and_backs_up_what_it_replaces() {
+        let home = temp_cargo_home("switch-save");
+        let path = config_path(&home);
+        fs::write(&path, DOCUMENTED).unwrap();
+
+        let saved = save(&home, "[build]\njobs = 8\n").unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[build]\njobs = 8\n");
+        assert_eq!(
+            fs::read_to_string(saved.backup.unwrap()).unwrap(),
+            DOCUMENTED
+        );
+        assert_eq!(saved.config.registry, RegistrySource::Official);
+
+        let error = save(&home, "[build]\njobs = \n").unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[build]\njobs = 8\n");
+        // Only the file and its backup are left behind, not the file written on the way.
+        assert_eq!(fs::read_dir(&home).unwrap().count(), 2);
+
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn the_menu_marks_the_choice_in_use_and_names_every_entry() {
+        assert_eq!(
+            Choice::ALL.map(Choice::label),
+            ["官方默认源", "字节 RsProxy", "中科大 USTC", "清华 TUNA"]
+        );
+        assert_eq!(
+            Choice::of(&RegistrySource::Official),
+            Some(Choice::Official)
+        );
+        assert_eq!(
+            Choice::of(&RegistrySource::Mirror(Mirror::Ustc)),
+            Some(Choice::Mirror(Mirror::Ustc))
+        );
+        assert_eq!(Choice::of(&RegistrySource::Invalid("…".into())), None);
+    }
+}

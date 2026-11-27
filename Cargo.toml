@@ -1,0 +1,13 @@
+[package]
+name = "rsup"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gpui-kit = "0.11.0"
+reqwest = "0.13.5"
+tokio = { version = "1.54.1", features = ["full"] }
+toml = "1.2.3"
+toml_edit = "0.25"
+serde_json = "1"
+url = "2"

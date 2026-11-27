@@ -1,0 +1,463 @@
+//! The installed toolchains, each expandable to its components and targets.
+
+use std::collections::BTreeSet;
+
+use gpui_kit::{
+    AnyElement, App, Context, Entity, IntoElement, Render, SharedString, Subscription, Window,
+    component::{
+        ActiveTheme, Disableable as _, Icon, IconName, Sizable as _,
+        button::Button,
+        collapsible::Collapsible,
+        h_flex,
+        input::{Input, InputEvent, InputState},
+        spinner::Spinner,
+        tag::Tag,
+        v_flex,
+    },
+    div,
+    prelude::*,
+    px,
+};
+
+use super::{
+    state::{Loadable, RustState},
+    widgets::{self, ellipsis, page, page_body},
+};
+use crate::core::{Toolchain, ToolchainDetails, Update};
+
+pub struct ToolchainsPage {
+    state: Entity<RustState>,
+    /// The toolchains whose details are expanded.
+    expanded: BTreeSet<String>,
+    /// The name of the toolchain to install, as typed.
+    install: Entity<InputState>,
+    /// Why the name typed cannot be installed.
+    rejected: Option<String>,
+    #[allow(dead_code)]
+    subscriptions: Vec<Subscription>,
+}
+
+impl ToolchainsPage {
+    pub fn new(state: &Entity<RustState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let install = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入要安装的工具链，如 nightly 或 1.85.0")
+        });
+        Self {
+            state: state.clone(),
+            expanded: BTreeSet::new(),
+            install: install.clone(),
+            rejected: None,
+            subscriptions: vec![
+                cx.observe(state, |this, _, cx| this.load_expanded(cx)),
+                cx.subscribe_in(
+                    &install,
+                    window,
+                    |this, _, event: &InputEvent, window, cx| {
+                        match event {
+                            InputEvent::Change => {
+                                // A refused name is judged again once it changes.
+                                this.rejected = None;
+                                cx.notify();
+                            }
+                            InputEvent::PressEnter { .. } => this.install(window, cx),
+                            _ => {}
+                        }
+                    },
+                ),
+            ],
+        }
+    }
+
+    /// Installs the toolchain whose name is typed, or says here why that name is refused.
+    fn install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.install.read(cx).value().to_string();
+        let started = self
+            .state
+            .update(cx, |state, cx| state.install_toolchain(&name, cx));
+        if started.is_ok() {
+            // The name is being installed; the field is free for the next one.
+            self.install
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.rejected = started.err();
+        cx.notify();
+    }
+
+    fn toggle(&mut self, toolchain: &str, cx: &mut Context<Self>) {
+        if !self.expanded.insert(toolchain.to_string()) {
+            self.expanded.remove(toolchain);
+        }
+        self.load_expanded(cx);
+    }
+
+    fn set_default(&mut self, toolchain: &str, cx: &mut Context<Self>) {
+        self.state
+            .update(cx, |state, cx| state.set_default_toolchain(toolchain, cx));
+    }
+
+    fn update(&mut self, toolchain: &str, cx: &mut Context<Self>) {
+        self.state
+            .update(cx, |state, cx| state.update_toolchain(toolchain, cx));
+    }
+
+    /// Asks for the details of every expanded toolchain that has none yet, as after a refresh.
+    fn load_expanded(&self, cx: &mut Context<Self>) {
+        let state = self.state.clone();
+        for name in &self.expanded {
+            state.update(cx, |state, cx| state.ensure_details(name, cx));
+        }
+        cx.notify();
+    }
+
+    /// The toolchains to list, or the page to show instead of the list.
+    fn toolchains<'a>(&self, cx: &'a App) -> Result<&'a [Toolchain], AnyElement> {
+        let state = self.state.read(cx);
+        match state.snapshot.as_ref().map(|snapshot| &snapshot.toolchains) {
+            None => Err(widgets::loading(cx)),
+            Some(Err(message)) => Err(widgets::failure(message)),
+            Some(Ok(toolchains)) if toolchains.toolchains.is_empty() => Err(widgets::empty_state(
+                IconName::Cpu,
+                "尚未安装工具链",
+                "在上方输入工具链名称（如 stable 或 nightly）即可安装。",
+            )
+            .into_any_element()),
+            Some(Ok(toolchains)) => Ok(&toolchains.toolchains),
+        }
+    }
+
+    fn render_toolbar(&self, outdated: usize, busy: bool, cx: &Context<Self>) -> impl IntoElement {
+        h_flex()
+            .flex_shrink_0()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .child(
+                Button::new("check-updates")
+                    .small()
+                    .label("检查更新")
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state
+                            .update(cx, |state, cx| state.check_toolchain_updates(cx))
+                    })),
+            )
+            .when(outdated > 0, |this| {
+                this.child(
+                    Button::new("update-all")
+                        .small()
+                        .outline()
+                        .label(format!("全部更新（{outdated}）"))
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state
+                                .update(cx, |state, cx| state.update_every_toolchain(cx))
+                        })),
+                )
+            })
+            .child(div().flex_1())
+            .child(Input::new(&self.install).small().w(px(300.)).disabled(busy))
+            .child(
+                Button::new("install-toolchain")
+                    .small()
+                    .label("安装")
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.install(window, cx))),
+            )
+    }
+
+    fn render_toolchain(
+        &self,
+        view: Entity<Self>,
+        toolchain: &Toolchain,
+        details: Option<&Loadable<ToolchainDetails>>,
+        busy: bool,
+        update: Option<&str>,
+        cx: &App,
+    ) -> impl IntoElement {
+        let expanded = self.expanded.contains(&toolchain.name);
+        let theme = cx.theme();
+        let name = SharedString::from(toolchain.name.clone());
+
+        let header = h_flex()
+            .w_full()
+            .items_center()
+            .gap_2()
+            // The buttons on the right act on the toolchain whatever its details show, so they
+            // sit outside the part of the row that unfolds it.
+            .child(
+                h_flex()
+                    .id(name.clone())
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_3()
+                    .p_3()
+                    .rounded(theme.radius)
+                    .cursor_pointer()
+                    .when(!expanded, |this| this.hover(|style| style.bg(theme.accent)))
+                    .on_click({
+                        let view = view.clone();
+                        move |_, _, cx| view.update(cx, |this, cx| this.toggle(name.as_ref(), cx))
+                    })
+                    .child(
+                        Icon::new(if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .small()
+                        .text_color(theme.muted_foreground),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(toolchain.name.clone())
+                                    .when(toolchain.is_default, |this| {
+                                        this.child(Tag::primary().small().child("default"))
+                                    })
+                                    .when(!toolchain.overrides.is_empty(), |this| {
+                                        this.child(Tag::info().small().outline().child("override"))
+                                    }),
+                            )
+                            .child(
+                                ellipsis(toolchain.path.display().to_string())
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground),
+                            ),
+                    )
+                    .child(match &toolchain.compiler {
+                        Some(compiler) => v_flex()
+                            .items_end()
+                            .flex_shrink_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .child(compiler.version.release.clone()),
+                            )
+                            .child(
+                                ellipsis(compiler.version.commit_date.clone().unwrap_or_default())
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .into_any_element(),
+                        None => div()
+                            .flex_shrink_0()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child("没有可用的 rustc")
+                            .into_any_element(),
+                    }),
+            )
+            .child(actions(toolchain, busy, update, view));
+
+        let details = match details {
+            Some(Loadable::Loaded(details)) => details_block(toolchain, details, cx),
+            Some(Loadable::Failed(message)) => v_flex()
+                .pl_10()
+                .py_2()
+                .text_color(theme.danger)
+                .child(format!("无法读取组件与编译目标：{message}"))
+                .into_any_element(),
+            _ => h_flex()
+                .pl_10()
+                .py_2()
+                .gap_2()
+                .text_color(theme.muted_foreground)
+                .child(Spinner::new().xsmall())
+                .child("正在读取组件与编译目标…")
+                .into_any_element(),
+        };
+
+        Collapsible::new()
+            .open(expanded)
+            .child(header)
+            .content(details)
+    }
+}
+
+impl Render for ToolchainsPage {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let cx = &*cx;
+        let state = self.state.read(cx);
+        let busy = state.job().is_some();
+        let updates = &state.updates;
+        let outdated = updates
+            .iter()
+            .filter(|update| update.version.is_some())
+            .count();
+
+        let list: Vec<AnyElement> = match self.toolchains(cx) {
+            Ok(toolchains) => {
+                let view = cx.entity();
+                toolchains
+                    .iter()
+                    .map(|toolchain| {
+                        let details = state.details.get(&toolchain.name);
+                        let update = state.update_for(&toolchain.name);
+                        self.render_toolchain(view.clone(), toolchain, details, busy, update, cx)
+                            .into_any_element()
+                    })
+                    .collect()
+            }
+            // The toolbar stays: a toolchain can be installed where there is none yet.
+            Err(blank) => vec![blank],
+        };
+
+        page("toolchains")
+            .child(
+                page_body()
+                    .gap_3()
+                    .child(self.render_toolbar(outdated, busy, cx))
+                    .children(updates_note(updates, cx))
+                    .children(self.rejected.as_deref().map(|message| refused(message, cx)))
+                    .children(list),
+            )
+            .into_any_element()
+    }
+}
+
+/// What can be done to an installed toolchain from its row.
+fn actions(
+    toolchain: &Toolchain,
+    busy: bool,
+    update: Option<&str>,
+    view: Entity<ToolchainsPage>,
+) -> impl IntoElement {
+    // As wide as the two buttons it can hold, so that every version sits in the same column.
+    let mut row = h_flex()
+        .flex_shrink_0()
+        .w(px(140.))
+        .items_center()
+        .justify_end()
+        .gap_2();
+    if !toolchain.is_default {
+        let target = toolchain.name.clone();
+        row = row.child(
+            Button::new(format!("set-default/{}", toolchain.name))
+                .small()
+                .outline()
+                .label("设为默认")
+                .disabled(busy)
+                .on_click({
+                    let view = view.clone();
+                    move |_, _, cx| view.update(cx, |this, cx| this.set_default(&target, cx))
+                }),
+        );
+    }
+    if let Some(version) = update {
+        let target = toolchain.name.clone();
+        row = row.child(
+            Button::new(format!("update/{}", toolchain.name))
+                .small()
+                .outline()
+                .label("更新")
+                .tooltip(format!("更新到 {version}"))
+                .disabled(busy)
+                .on_click(move |_, _, cx| view.update(cx, |this, cx| this.update(&target, cx))),
+        );
+    }
+    row
+}
+
+/// What the last check found; nothing before one was made.
+fn updates_note(updates: &[Update], cx: &App) -> Option<AnyElement> {
+    if updates.is_empty() {
+        return None;
+    }
+    let newer: Vec<String> = updates
+        .iter()
+        .filter_map(|update| {
+            update
+                .version
+                .as_ref()
+                .map(|version| format!("{} → {version}", update.toolchain))
+        })
+        .collect();
+    let text = if newer.is_empty() {
+        "上次检查：所有工具链都已是最新".to_string()
+    } else {
+        format!("上次检查发现可更新：{}", newer.join("，"))
+    };
+    Some(
+        h_flex()
+            .items_start()
+            .gap_2()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(Icon::new(IconName::Info).small())
+            // It names every outdated toolchain, so it wraps instead of running off the page.
+            .child(div().flex_1().min_w_0().child(text))
+            .into_any_element(),
+    )
+}
+
+/// Why the name typed cannot be installed.
+fn refused(message: &str, cx: &App) -> impl IntoElement {
+    h_flex()
+        .items_start()
+        .gap_2()
+        .text_sm()
+        .text_color(cx.theme().danger)
+        .child(Icon::new(IconName::CircleAlert).small())
+        .child(message.to_string())
+}
+
+fn details_block(toolchain: &Toolchain, details: &ToolchainDetails, cx: &App) -> AnyElement {
+    let overrides: Vec<String> = toolchain
+        .overrides
+        .iter()
+        .map(|directory| directory.display().to_string())
+        .collect();
+    v_flex()
+        .w_full()
+        .pl_10()
+        .pr_3()
+        .pb_3()
+        .gap_3()
+        .child(tag_list("组件", &details.components, cx))
+        .child(tag_list("编译目标", &details.targets, cx))
+        .when(!overrides.is_empty(), |this| {
+            this.child(tag_list("目录覆盖", &overrides, cx))
+        })
+        .into_any_element()
+}
+
+fn tag_list(label: &'static str, items: &[String], cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let items = if items.is_empty() {
+        div()
+            .text_sm()
+            .text_color(theme.muted_foreground)
+            .child("无")
+            .into_any_element()
+    } else {
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .children(items.iter().map(|item| {
+                Tag::secondary()
+                    .outline()
+                    .font_family(theme.mono_font_family.clone())
+                    .child(item.clone())
+            }))
+            .into_any_element()
+    };
+    v_flex()
+        .gap_1p5()
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(label),
+        )
+        .child(items)
+        .into_any_element()
+}
