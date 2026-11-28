@@ -2,6 +2,7 @@
 name = "rsup"
 version = "0.1.0"
 edition = "2024"
+build = "build.rs"
 
 [dependencies]
 gpui-kit = "0.11.0"
@@ -16,3 +17,26 @@ url = "2"
 [dev-dependencies]
 # Headless windows for the tests of the views.
 gpui-kit = { version = "0.11.0", features = ["test-support"] }
+
+[build-dependencies]
+# The icon of the Windows executable.
+embed-resource = "3.0"
+
+# `cargo bundle --release` wraps the executable in rsup.app.
+[package.metadata.bundle]
+name = "rsup"
+identifier = "cn.net.404.rsup"
+icon = ["assets/icon.icns"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The icon in the Dock when rsup runs without rsup.app.
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSResponder", "NSImage"] }
+objc2-foundation = { version = "0.3", features = ["NSData"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

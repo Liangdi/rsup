@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <!-- icon.svg with a bigger gear and a bolder arrow, for sizes up to 48 px. -->
+    <path id="plate" d="M 512 100 C 711.3 100 812.7 95.4 870.7 153.3 C 928.6 211.3 924 312.7 924 512 C 924 711.3 928.6 812.7 870.7 870.7 C 812.7 928.6 711.3 924 512 924 C 312.7 924 211.3 928.6 153.3 870.7 C 95.4 812.7 100 711.3 100 512 C 100 312.7 95.4 211.3 153.3 153.3 C 211.3 95.4 312.7 100 512 100 Z"/>
+    <path id="gear" d="M 450.5 234.7 L 459.4 180.1 A 336 336 0 0 1 564.6 180.1 L 573.5 234.7 A 284 284 0 0 1 664.6 272.5 L 709.5 240.2 A 336 336 0 0 1 783.8 314.5 L 751.5 359.4 A 284 284 0 0 1 789.3 450.5 L 843.9 459.4 A 336 336 0 0 1 843.9 564.6 L 789.3 573.5 A 284 284 0 0 1 751.5 664.6 L 783.8 709.5 A 336 336 0 0 1 709.5 783.8 L 664.6 751.5 A 284 284 0 0 1 573.5 789.3 L 564.6 843.9 A 336 336 0 0 1 459.4 843.9 L 450.5 789.3 A 284 284 0 0 1 359.4 751.5 L 314.5 783.8 A 336 336 0 0 1 240.2 709.5 L 272.5 664.6 A 284 284 0 0 1 234.7 573.5 L 180.1 564.6 A 336 336 0 0 1 180.1 459.4 L 234.7 450.5 A 284 284 0 0 1 272.5 359.4 L 240.2 314.5 A 336 336 0 0 1 314.5 240.2 L 359.4 272.5 A 284 284 0 0 1 450.5 234.7 Z M 512 322 A 190 190 0 0 0 512 702 A 190 190 0 0 0 512 322 Z"/>
+    <path id="arrow" d="M 512 366 L 652 512 L 552 512 L 552 648 L 472 648 L 472 512 L 372 512 Z"/>
+
+    <linearGradient id="plate-fill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3b3532"/>
+      <stop offset="1" stop-color="#191513"/>
+    </linearGradient>
+    <radialGradient id="glow" gradientUnits="userSpaceOnUse" cx="512" cy="486" r="440">
+      <stop offset="0" stop-color="#f4581a" stop-opacity="0.26"/>
+      <stop offset="1" stop-color="#f4581a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="plate-edge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity="0.2"/>
+      <stop offset="0.45" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="gear-fill" gradientUnits="userSpaceOnUse" x1="0" y1="166" x2="0" y2="858">
+      <stop offset="0" stop-color="#ff9d57"/>
+      <stop offset="0.5" stop-color="#f3571a"/>
+      <stop offset="1" stop-color="#cf3d06"/>
+    </linearGradient>
+    <linearGradient id="arrow-fill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff"/>
+      <stop offset="1" stop-color="#f3e4cb"/>
+    </linearGradient>
+
+    <clipPath id="plate-clip"><use xlink:href="#plate"/></clipPath>
+  </defs>
+
+  <use xlink:href="#plate" fill="url(#plate-fill)"/>
+  <use xlink:href="#plate" fill="url(#glow)" clip-path="url(#plate-clip)"/>
+  <use xlink:href="#plate" fill="none" stroke="url(#plate-edge)" stroke-width="12" clip-path="url(#plate-clip)"/>
+
+  <use xlink:href="#gear" fill="url(#gear-fill)" stroke="url(#gear-fill)" stroke-width="20" stroke-linejoin="round"/>
+  <use xlink:href="#arrow" fill="url(#arrow-fill)" stroke="url(#arrow-fill)" stroke-width="20" stroke-linejoin="round"/>
+</svg>
