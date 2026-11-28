@@ -25,6 +25,8 @@ jobs:
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
+          # The job has no checkout, so gh cannot read the repository from a remote.
+          GH_REPO: ${{ github.repository }}
           NOTES: |
             rsup 是一个用 Rust 和 GPUI 编写的桌面应用，用来查看和管理本地的 Rust 开发环境：rustup 工具链、`cargo install` 安装的全局包、Cargo 镜像源与 registry token，以及打开的 Cargo 项目（依赖、依赖树和依赖更新）。
 
