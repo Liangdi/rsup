@@ -10,6 +10,7 @@ repository = "https://github.com/Liangdi/rsup"
 license = "MIT"
 keywords = ["rustup", "cargo", "toolchain", "gui", "gpui"]
 categories = ["development-tools", "gui"]
+exclude = ["assets/screenshots"]
 
 [dependencies]
 gpui-kit = "0.11.0"

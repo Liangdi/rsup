@@ -26,6 +26,18 @@ rsup 是一个用 Rust 和 GPUI（[gpui-kit](https://crates.io/crates/gpui-kit)�
 
 界面由 GPUI 原生渲染，不依赖 WebView。rsup 遵循 `RUSTUP_HOME` 和 `CARGO_HOME` 环境变量，安装、更新和卸载都通过本机的 `rustup` 与 `cargo` 完成。
 
+## 界面
+
+| 概览 | 工具链 |
+| --- | --- |
+| ![概览](https://raw.githubusercontent.com/Liangdi/rsup/main/assets/screenshots/overview.png) | ![工具链](https://raw.githubusercontent.com/Liangdi/rsup/main/assets/screenshots/toolchains.png) |
+| **全局包** | **当前项目 · 依赖** |
+| ![全局包](https://raw.githubusercontent.com/Liangdi/rsup/main/assets/screenshots/crates.png) | ![当前项目的依赖](https://raw.githubusercontent.com/Liangdi/rsup/main/assets/screenshots/project.png) |
+| **依赖树** | **Registry** |
+| ![依赖树](https://raw.githubusercontent.com/Liangdi/rsup/main/assets/screenshots/project-tree.png) | ![Registry](https://raw.githubusercontent.com/Liangdi/rsup/main/assets/screenshots/registry.png) |
+| **配置中心** | **终端面板与深色主题** |
+| ![配置中心](https://raw.githubusercontent.com/Liangdi/rsup/main/assets/screenshots/config.png) | ![终端面板](https://raw.githubusercontent.com/Liangdi/rsup/main/assets/screenshots/terminal.png) |
+
 ## 功能
 
 ### 概览
