@@ -3,6 +3,7 @@
 mod config;
 mod crates;
 mod overview;
+mod registry;
 mod state;
 mod terminal;
 mod toolchains;
@@ -35,6 +36,7 @@ use crate::core::RegistrySource;
 use config::ConfigPage;
 use crates::CratesPage;
 use overview::OverviewPage;
+use registry::RegistryPage;
 use state::{DirSize, Event, Loadable, Outcome, RustState, format_elapsed};
 use terminal::TerminalView;
 use toolchains::ToolchainsPage;
@@ -49,27 +51,36 @@ enum Page {
     Overview,
     Toolchains,
     Crates,
+    Registry,
     Config,
 }
 
 impl Page {
-    const ALL: [Page; 4] = [Page::Overview, Page::Toolchains, Page::Crates, Page::Config];
+    const ALL: [Page; 5] = [
+        Page::Overview,
+        Page::Toolchains,
+        Page::Crates,
+        Page::Registry,
+        Page::Config,
+    ];
 
     fn title(self) -> &'static str {
         match self {
             Page::Overview => "概览",
             Page::Toolchains => "工具链",
             Page::Crates => "全局包",
+            Page::Registry => "Registry",
             Page::Config => "配置中心",
         }
     }
 
-    fn icon(self) -> IconName {
+    fn icon(self) -> Icon {
         match self {
-            Page::Overview => IconName::LayoutDashboard,
-            Page::Toolchains => IconName::Cpu,
-            Page::Crates => IconName::SquareTerminal,
-            Page::Config => IconName::Settings,
+            Page::Overview => Icon::new(IconName::LayoutDashboard),
+            Page::Toolchains => Icon::new(IconName::Cpu),
+            Page::Crates => Icon::new(IconName::SquareTerminal),
+            Page::Registry => Icon::new(gpui_kit::assets::IconName::KeyRound),
+            Page::Config => Icon::new(IconName::Settings),
         }
     }
 }
@@ -121,6 +132,7 @@ pub struct Workbench {
     overview: Entity<OverviewPage>,
     toolchains: Entity<ToolchainsPage>,
     crates: Entity<CratesPage>,
+    registry: Entity<RegistryPage>,
     config: Entity<ConfigPage>,
     terminal: Entity<TerminalView>,
     #[allow(dead_code)]
@@ -140,6 +152,7 @@ impl Workbench {
         let overview = cx.new(|cx| OverviewPage::new(&state, cx));
         let toolchains = cx.new(|cx| ToolchainsPage::new(&state, window, cx));
         let crates = cx.new(|cx| CratesPage::new(&state, window, cx));
+        let registry = cx.new(|cx| RegistryPage::new(&state, window, cx));
         let config = cx.new(|cx| ConfigPage::new(&state, window, cx));
 
         let mut this = Self {
@@ -150,6 +163,7 @@ impl Workbench {
             overview,
             toolchains,
             crates,
+            registry,
             config,
             terminal,
             subscriptions: Vec::new(),
@@ -492,6 +506,7 @@ impl Render for Workbench {
             Page::Overview => self.overview.clone().into_any_element(),
             Page::Toolchains => self.toolchains.clone().into_any_element(),
             Page::Crates => self.crates.clone().into_any_element(),
+            Page::Registry => self.registry.clone().into_any_element(),
             Page::Config => self.config.clone().into_any_element(),
         };
 
@@ -684,6 +699,7 @@ pub(crate) mod test_support {
                 })
                 .collect()),
             config: Ok(None),
+            credentials: Ok(None),
         }
     }
 }

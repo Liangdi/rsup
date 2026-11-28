@@ -9,6 +9,7 @@ pub mod crate_updates;
 pub mod crates_meta;
 pub mod env;
 pub mod process;
+pub mod registry;
 pub mod toolchain;
 
 use std::path::{Path, PathBuf};
@@ -17,6 +18,7 @@ pub use config_toml::{CargoConfig, Choice, RegistrySource, Written};
 pub use crate_updates::{CrateUpdate, CrateUpdates};
 pub use crates_meta::{CrateSource, InstalledCrate};
 pub use env::Dir;
+pub use registry::{Credentials, Registry, Token};
 pub use toolchain::{Toolchain, ToolchainDetails, ToolchainSet, Update};
 
 /// Everything the read-only views show, taken at one moment.
@@ -35,6 +37,9 @@ pub struct Snapshot {
     pub crates: Result<Vec<InstalledCrate>, String>,
     /// `Ok(None)`: neither `config.toml` nor the legacy `config` exists.
     pub config: Result<Option<CargoConfig>, String>,
+    /// The file that holds the tokens of the registries. `Ok(None)`: neither `credentials.toml`
+    /// nor the legacy `credentials` exists.
+    pub credentials: Result<Option<Credentials>, String>,
 }
 
 impl Snapshot {
@@ -57,8 +62,27 @@ impl Snapshot {
             toolchains,
             crates: crates_meta::load(&paths.cargo_home.path).map_err(|error| error.to_string()),
             config: config_toml::load(&paths.cargo_home.path).map_err(|error| error.to_string()),
+            credentials: registry::load(&paths.cargo_home.path).map_err(|error| error.to_string()),
             paths,
         }
+    }
+
+    /// The registries that can be logged in to, and the token saved for each.
+    pub fn registries(&self) -> Vec<Registry> {
+        registry::registries(
+            self.credentials
+                .as_ref()
+                .ok()
+                .and_then(|file| file.as_ref())
+                .and_then(Credentials::table)
+                .as_ref(),
+            self.config
+                .as_ref()
+                .ok()
+                .and_then(|file| file.as_ref())
+                .and_then(CargoConfig::table)
+                .as_ref(),
+        )
     }
 
     /// rustup, wherever it was found.
@@ -126,6 +150,7 @@ mod tests {
             toolchains: Ok(ToolchainSet { toolchains }),
             crates: Ok(Vec::new()),
             config: Ok(None),
+            credentials: Ok(None),
         };
 
         assert_eq!(snapshot(Vec::new()).cargo(), None);

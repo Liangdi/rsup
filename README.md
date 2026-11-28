@@ -11,7 +11,7 @@
   <a href="https://github.com/Liangdi/rsup/blob/main/LICENSE"><img src="https://img.shields.io/crates/l/rsup?style=flat-square" alt="License: MIT"></a>
 </p>
 
-> rsup is a lightweight native GUI for the local Rust development environment: toolchains, `cargo install`ed crates and registry mirrors. It is built with Rust and GPUI.
+> rsup is a lightweight native GUI for the local Rust development environment: toolchains, `cargo install`ed crates, registry mirrors and registry tokens. It is built with Rust and GPUI.
 > This README, like the app's interface, is in Chinese.
 
 ## 简介
@@ -21,6 +21,7 @@ rsup 是一个用 Rust 和 GPUI（[gpui-kit](https://crates.io/crates/gpui-kit)�
 - **工具链**：rustup 安装的工具链、组件和编译目标
 - **全局包**：`cargo install` 安装的命令行工具
 - **配置**：`~/.cargo/config.toml` 里的镜像源
+- **Registry**：crates.io 和私有 registry 的登录 token
 
 界面由 GPUI 原生渲染，不依赖 WebView。rsup 遵循 `RUSTUP_HOME` 和 `CARGO_HOME` 环境变量，安装、更新和卸载都通过本机的 `rustup` 与 `cargo` 完成。
 
@@ -47,6 +48,14 @@ rsup 是一个用 Rust 和 GPUI（[gpui-kit](https://crates.io/crates/gpui-kit)�
 - 向 registry 的稀疏索引查询最新版本，可以勾选多个包一起更新，也可以全部更新
 - 更新沿用原来的安装参数（registry、features、profile、target），新版本替换旧版本
 - 卸载，执行前需要确认
+
+### Registry
+
+- 列出 crates.io 和 `$CARGO_HOME/config.toml` 里 `[registries.<name>]` 定义的每个 registry：索引地址，以及本机是否保存了它的 token
+- 在行内登录或更换 token。token 保存到 `$CARGO_HOME/credentials.toml`（crates.io 写在 `[registry]` 下，其余写在 `[registries.<name>]` 下），文件只有当前用户可读；其余内容和注释保持原样
+- 复制或移除 token。移除前需要确认，并且只删除本机保存的 token，不会在 registry 上吊销它
+- 添加私有 registry：填写名称、索引地址和可选的 token，`[registries.<name>]` 会写入 `config.toml`，原文件备份为 `.bak` 文件
+- 写在 `config.toml` 里的旧式 token 也会被识别，更换或移除时一并处理
 
 ### 配置中心
 

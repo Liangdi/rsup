@@ -319,7 +319,7 @@ fn mirror_menu(
 }
 
 /// A line in the danger colour saying what is wrong.
-fn alert(message: impl Into<gpui_kit::SharedString>, cx: &App) -> AnyElement {
+pub(super) fn alert(message: impl Into<gpui_kit::SharedString>, cx: &App) -> AnyElement {
     let theme = cx.theme();
     h_flex()
         .flex_shrink_0()

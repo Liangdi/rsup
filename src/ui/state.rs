@@ -13,7 +13,7 @@ use gpui_kit::{AsyncApp, Context, EventEmitter, WeakEntity};
 
 use crate::core::{
     self, Choice, CrateUpdate, CrateUpdates, InstalledCrate, Snapshot, ToolchainDetails, Update,
-    config_toml, crate_updates, process::Invocation, toolchain::CHECK_SUCCESS_CODES,
+    config_toml, crate_updates, process::Invocation, registry, toolchain::CHECK_SUCCESS_CODES,
 };
 
 /// How often the output of a running command is read out.
@@ -615,15 +615,10 @@ impl RustState {
     ) {
         match written {
             Ok(written) => {
+                let backup = backup_note(&written);
                 if let Some(snapshot) = self.snapshot.as_mut() {
                     snapshot.config = Ok(Some(written.config));
                 }
-                let backup = written.backup.as_ref().map_or_else(String::new, |path| {
-                    format!(
-                        "，原文件备份为 {}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    )
-                });
                 cx.emit(Event::Notice {
                     message: format!("{done}{backup}"),
                     error: false,
@@ -698,6 +693,180 @@ impl RustState {
                 }),
             },
         );
+    }
+
+    /// Saves `token` as the token of `registry` (`None` is crates.io), or says here why it
+    /// cannot be saved.
+    pub fn save_token(
+        &mut self,
+        registry: Option<&str>,
+        token: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        registry::check_token(token)?;
+        let Some(cargo_home) = self.cargo_home() else {
+            return Ok(());
+        };
+        let registry = registry.map(str::to_string);
+        let token = token.trim().to_string();
+        let label = label_of(registry.as_deref());
+        let failed = format!("无法保存 {label} 的 token");
+        load(
+            cx,
+            move || {
+                registry::save_token(&cargo_home, registry.as_deref(), &token)
+                    .map_err(|error| error.to_string())
+            },
+            move |this, files, cx| {
+                this.registries_changed(
+                    files,
+                    move |files| format!("已保存 {label} 的 token{}", legacy_note(files)),
+                    failed,
+                    cx,
+                )
+            },
+        );
+        Ok(())
+    }
+
+    /// Takes the token of `registry` (`None` is crates.io) out of the files that hold it.
+    pub fn remove_token(&mut self, registry: Option<&str>, cx: &mut Context<Self>) {
+        let Some(cargo_home) = self.cargo_home() else {
+            return;
+        };
+        let registry = registry.map(str::to_string);
+        let label = label_of(registry.as_deref());
+        let failed = format!("无法移除 {label} 的 token");
+        load(
+            cx,
+            move || {
+                registry::remove_token(&cargo_home, registry.as_deref())
+                    .map_err(|error| error.to_string())
+            },
+            move |this, files, cx| {
+                this.registries_changed(
+                    files,
+                    move |files| format!("已移除 {label} 的 token{}", legacy_note(files)),
+                    failed,
+                    cx,
+                )
+            },
+        );
+    }
+
+    /// Defines the registry `name` in the configuration with its index at `index`, and saves
+    /// `token` for it unless it is blank; `Err` says here why that cannot be done.
+    pub fn add_registry(
+        &mut self,
+        name: &str,
+        index: &str,
+        token: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        registry::check_name(name)?;
+        registry::check_index(index)?;
+        let token = token.trim();
+        if !token.is_empty() {
+            registry::check_token(token)?;
+        }
+        let name = name.trim().to_string();
+        let known = self.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot
+                .registries()
+                .iter()
+                .any(|registry| registry.name.as_deref() == Some(&name))
+        });
+        if known {
+            return Err(format!("registry {name} 已经在列表里了"));
+        }
+        let Some(cargo_home) = self.cargo_home() else {
+            return Ok(());
+        };
+        let index = index.trim().to_string();
+        let token = (!token.is_empty()).then(|| token.to_string());
+        let failed = format!("无法添加 registry {name}");
+        let added = name.clone();
+        load(
+            cx,
+            move || {
+                registry::add_registry(&cargo_home, &name, &index, token.as_deref())
+                    .map_err(|error| error.to_string())
+            },
+            move |this, files, cx| {
+                this.registries_changed(
+                    files,
+                    move |files| {
+                        let backup = files.config.as_ref().map_or_else(String::new, backup_note);
+                        let saved = if files.credentials.is_some() {
+                            "，token 已保存"
+                        } else {
+                            ""
+                        };
+                        format!("已添加 registry {added}{backup}{saved}")
+                    },
+                    failed,
+                    cx,
+                )
+            },
+        );
+        Ok(())
+    }
+
+    /// Takes the registry `name` out of the configuration, and its token with it.
+    pub fn remove_registry(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(cargo_home) = self.cargo_home() else {
+            return;
+        };
+        let name = name.to_string();
+        let failed = format!("无法移除 registry {name}");
+        let removed = name.clone();
+        load(
+            cx,
+            move || {
+                registry::remove_registry(&cargo_home, &name).map_err(|error| error.to_string())
+            },
+            move |this, files, cx| {
+                this.registries_changed(
+                    files,
+                    move |files| {
+                        let backup = files.config.as_ref().map_or_else(String::new, backup_note);
+                        format!("已移除 registry {removed}{backup}")
+                    },
+                    failed,
+                    cx,
+                )
+            },
+        );
+    }
+
+    /// Takes note of the files a change to the registries left, and says what was done.
+    fn registries_changed(
+        &mut self,
+        files: Result<registry::Files, String>,
+        done: impl FnOnce(&registry::Files) -> String,
+        failed: String,
+        cx: &mut Context<Self>,
+    ) {
+        match files {
+            Ok(files) => {
+                if let Some(snapshot) = self.snapshot.as_mut() {
+                    if let Some(credentials) = files.credentials.as_ref() {
+                        snapshot.credentials = Ok(Some(credentials.clone()));
+                    }
+                    if let Some(written) = files.config.as_ref() {
+                        snapshot.config = Ok(Some(written.config.clone()));
+                    }
+                }
+                cx.emit(Event::Notice {
+                    message: done(&files),
+                    error: false,
+                });
+            }
+            Err(message) => cx.emit(Event::Notice {
+                message: format!("{failed}：{message}"),
+                error: true,
+            }),
+        }
     }
 
     pub fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
@@ -1006,6 +1175,33 @@ fn summarise_updates(updates: &[Update]) -> String {
     }
 }
 
+/// What the interface calls a registry: `crates.io`, or its name.
+fn label_of(registry: Option<&str>) -> String {
+    registry.unwrap_or("crates.io").to_string()
+}
+
+/// Where the previous version of a configuration that was just written is kept: `，原文件备份为
+/// config.toml.bak`.
+fn backup_note(written: &core::Written) -> String {
+    written.backup.as_ref().map_or_else(String::new, |path| {
+        format!(
+            "，原文件备份为 {}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        )
+    })
+}
+
+/// What else went with a token: the old one in the configuration, `，并移除了 config.toml 里的旧
+/// token`.
+fn legacy_note(files: &registry::Files) -> String {
+    files.config.as_ref().map_or_else(String::new, |written| {
+        format!(
+            "，并移除了 config.toml 里的旧 token{}",
+            backup_note(written)
+        )
+    })
+}
+
 /// A duration as a clock reads it: `00:12`, `03:05`, `1:02:03`.
 pub fn format_elapsed(duration: Duration) -> String {
     let seconds = duration.as_secs();
@@ -1145,6 +1341,7 @@ mod tests {
                 })
                 .collect()),
             config: Ok(None),
+            credentials: Ok(None),
         }
     }
 

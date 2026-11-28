@@ -276,14 +276,45 @@ pub struct Written {
     pub backup: Option<PathBuf>,
 }
 
+/// Defines the registry `name` in `[registries]` with its index at `index`, as
+/// `cargo install --registry <name>` needs it.
+pub fn add_registry(cargo_home: &Path, name: &str, index: &str) -> io::Result<Written> {
+    let path = writable_path(cargo_home);
+    let current = read_or_empty(&path)?;
+    let content = with_registry(&current, name, index)
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+    store(&path, path != config_path(cargo_home), content)
+}
+
+/// Takes the registry `name` and everything `[registries.<name>]` says out of the configuration.
+pub fn remove_registry(cargo_home: &Path, name: &str) -> io::Result<Option<Written>> {
+    let path = writable_path(cargo_home);
+    let current = read_or_empty(&path)?;
+    let content = without_registry(&current, name)
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+    if content == current {
+        return Ok(None);
+    }
+    store(&path, path != config_path(cargo_home), content).map(Some)
+}
+
+/// Takes the token of `registry` (`None` is crates.io) out of the configuration, where cargo kept
+/// tokens before they moved to `credentials.toml`. `Ok(None)` when it holds none.
+pub fn remove_token(cargo_home: &Path, registry: Option<&str>) -> io::Result<Option<Written>> {
+    let path = writable_path(cargo_home);
+    let current = read_or_empty(&path)?;
+    let content = without_token(&current, registry)
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+    if content == current {
+        return Ok(None);
+    }
+    store(&path, path != config_path(cargo_home), content).map(Some)
+}
+
 /// Switches which index stands in for crates.io and returns the file as it is now.
 pub fn switch_registry(cargo_home: &Path, choice: Choice) -> io::Result<Written> {
     let path = writable_path(cargo_home);
-    let current = match fs::read_to_string(&path) {
-        Ok(current) => current,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error),
-    };
+    let current = read_or_empty(&path)?;
     let content = replace_registry(&current, choice)
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
     store(&path, path != config_path(cargo_home), content)
@@ -303,6 +334,15 @@ pub fn validate(content: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+/// The text of the file at `path`: empty when there is none.
+pub(super) fn read_or_empty(path: &Path) -> io::Result<String> {
+    match fs::read_to_string(path) {
+        Ok(content) => Ok(content),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Checks that `content` is valid TOML, writes it over the file at `path` and interprets it.
 fn store(path: &Path, legacy: bool, content: String) -> io::Result<Written> {
     validate(&content).map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
@@ -318,9 +358,81 @@ pub fn replace_registry(content: &str, choice: Choice) -> Result<String, String>
     let mut document = content
         .parse::<DocumentMut>()
         .map_err(|error| error.to_string())?;
+    let sources = sub_tables(document.as_table_mut(), "source")?;
+
+    match choice {
+        Choice::Official => {
+            table(sources, "crates-io", "source.crates-io")?.remove("replace-with");
+        }
+        Choice::Mirror(mirror) => {
+            let (name, index) = mirror.source();
+            set_string(
+                table(sources, name, &format!("source.{name}"))?,
+                "registry",
+                index,
+            );
+            set_string(
+                table(sources, "crates-io", "source.crates-io")?,
+                "replace-with",
+                name,
+            );
+        }
+    }
+    Ok(document.to_string())
+}
+
+/// `content` with the registry `name` defined at `index`.
+pub fn with_registry(content: &str, name: &str, index: &str) -> Result<String, String> {
+    let mut document = content
+        .parse::<DocumentMut>()
+        .map_err(|error| error.to_string())?;
+    let registries = sub_tables(document.as_table_mut(), "registries")?;
+    set_string(
+        table(registries, name, &format!("registries.{name}"))?,
+        "index",
+        index,
+    );
+    Ok(document.to_string())
+}
+
+/// `content` without the registry `name`: the whole `[registries.<name>]` table goes.
+pub fn without_registry(content: &str, name: &str) -> Result<String, String> {
+    let mut document = content
+        .parse::<DocumentMut>()
+        .map_err(|error| error.to_string())?;
+    if let Some(registries) = document
+        .as_table_mut()
+        .get_mut("registries")
+        .and_then(Item::as_table_like_mut)
+    {
+        registries.remove(name);
+    }
+    Ok(document.to_string())
+}
+
+/// `content` without the token that `[registry]`, or `[registries.<name>]` for `Some(name)`, gives.
+pub fn without_token(content: &str, registry: Option<&str>) -> Result<String, String> {
+    let mut document = content
+        .parse::<DocumentMut>()
+        .map_err(|error| error.to_string())?;
     let root = document.as_table_mut();
-    let sources = root
-        .entry("source")
+    let table = match registry {
+        None => root.get_mut("registry"),
+        Some(name) => root
+            .get_mut("registries")
+            .and_then(|registries| registries.as_table_like_mut())
+            .and_then(|registries| registries.get_mut(name)),
+    };
+    if let Some(table) = table.and_then(Item::as_table_like_mut) {
+        table.remove("token");
+    }
+    Ok(document.to_string())
+}
+
+/// The table of subtables called `name` at the root of the configuration, created when it is
+/// missing.
+fn sub_tables<'a>(root: &'a mut Table, name: &str) -> Result<&'a mut dyn TableLike, String> {
+    root.entry(name)
         .or_insert_with(|| {
             let mut table = Table::new();
             // A table that only holds subtables goes without a header of its own.
@@ -328,33 +440,25 @@ pub fn replace_registry(content: &str, choice: Choice) -> Result<String, String>
             Item::Table(table)
         })
         .as_table_like_mut()
-        .ok_or("`source` 在配置中不是一个表")?;
-
-    match choice {
-        Choice::Official => {
-            table(sources, "crates-io")?.remove("replace-with");
-        }
-        Choice::Mirror(mirror) => {
-            let (name, index) = mirror.source();
-            set_string(table(sources, name)?, "registry", index);
-            set_string(table(sources, "crates-io")?, "replace-with", name);
-        }
-    }
-    Ok(document.to_string())
+        .ok_or_else(|| format!("`{name}` 在配置中不是一个表"))
 }
 
-/// The table called `name` inside `parent`, created when it is missing.
-fn table<'a>(parent: &'a mut dyn TableLike, name: &str) -> Result<&'a mut dyn TableLike, String> {
+/// The table called `name` inside `parent`, created when it is missing; `path` is where it lies.
+pub(super) fn table<'a>(
+    parent: &'a mut dyn TableLike,
+    name: &str,
+    path: &str,
+) -> Result<&'a mut dyn TableLike, String> {
     parent
         .entry(name)
         .or_insert_with(|| Item::Table(Table::new()))
         .as_table_like_mut()
-        .ok_or_else(|| format!("`source.{name}` 在配置中不是一个表"))
+        .ok_or_else(|| format!("`{path}` 在配置中不是一个表"))
 }
 
 /// Sets the string at `key` in `table`, keeping the comments a value there already carries, and
 /// leaving it alone when it already says `text`.
-fn set_string(table: &mut dyn TableLike, key: &str, text: &str) {
+pub(super) fn set_string(table: &mut dyn TableLike, key: &str, text: &str) {
     if table.get(key).and_then(Item::as_str) == Some(text) {
         return;
     }
@@ -372,11 +476,17 @@ fn set_string(table: &mut dyn TableLike, key: &str, text: &str) {
 /// The file to change: the one cargo reads, which is the legacy `config` only while there is no
 /// `config.toml`.
 fn writable_path(cargo_home: &Path) -> PathBuf {
-    let path = config_path(cargo_home);
+    cargo_file(cargo_home, "config")
+}
+
+/// The file cargo reads for `stem`: `<stem>.toml`, or the legacy `<stem>` without its extension
+/// while only that one exists.
+pub(super) fn cargo_file(cargo_home: &Path, stem: &str) -> PathBuf {
+    let path = cargo_home.join(format!("{stem}.toml"));
     if path.is_file() {
         return path;
     }
-    let legacy = cargo_home.join("config");
+    let legacy = cargo_home.join(stem);
     if legacy.is_file() { legacy } else { path }
 }
 
@@ -394,20 +504,59 @@ fn write_over(path: &Path, content: &str) -> io::Result<Option<PathBuf>> {
         fs::copy(path, &backup)?;
         Some(backup)
     } else {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         None
     };
-    // Written beside the file and moved into place, so an interrupted write cannot leave half a
-    // configuration behind.
+    write_new(path, content, None)?;
+    Ok(backup)
+}
+
+/// Writes `content` to a file beside `path` and moves it into place, so an interrupted write cannot
+/// leave half a file behind. `mode` is the permissions the file ends up with, where they can be set.
+pub(super) fn write_new(path: &Path, content: &str, mode: Option<u32>) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
     let temporary = path.with_extension(format!("rsup-{}", std::process::id()));
-    fs::write(&temporary, content)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Writable until its text is in, whatever the file is to become.
+        options.mode(mode | 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut file = options.open(&temporary)?;
+    let written = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| keep_mode(&temporary, mode));
+    drop(file);
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
     if let Err(error) = fs::rename(&temporary, path) {
         let _ = fs::remove_file(&temporary);
         return Err(error);
     }
-    Ok(backup)
+    Ok(())
+}
+
+/// Gives the file the permissions it is to keep, when they are narrower than it was made with.
+#[cfg(unix)]
+fn keep_mode(path: &Path, mode: Option<u32>) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    match mode {
+        Some(mode) => fs::set_permissions(path, fs::Permissions::from_mode(mode)),
+        None => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+fn keep_mode(_: &Path, _: Option<u32>) -> io::Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]
