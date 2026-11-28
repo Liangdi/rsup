@@ -11,11 +11,12 @@ mod toolchains;
 mod widgets;
 
 use gpui_kit::{
-    App, AppContext as _, Bounds, Context, Entity, FontWeight, PathPromptOptions, Pixels, Point,
-    Styled, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    AnyElement, App, AppContext as _, Bounds, Context, Entity, FontWeight, PathPromptOptions,
+    Pixels, Point, Styled, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
     component::{
         ActiveTheme, Icon, IconName, Selectable as _, Sizable as _, Theme, ThemeMode, WindowExt,
         button::{Button, ButtonVariants as _},
+        empty::EmptyContent,
         h_flex,
         input::{Input, InputEvent, InputState},
         label::Label,
@@ -51,7 +52,7 @@ const TERMINAL_HEIGHT: Pixels = px(280.);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
     Overview,
-    /// The Cargo project that is open; one of the pages only once there is one.
+    /// The Cargo project that is open, and until there is one, the way to open one.
     Project,
     Toolchains,
     Crates,
@@ -89,11 +90,6 @@ impl Page {
             Page::Registry => Icon::new(gpui_kit::assets::IconName::KeyRound),
             Page::Config => Icon::new(IconName::Settings),
         }
-    }
-
-    /// Whether the page is one of the sidebar's: the project's only once a project is open.
-    fn shows(self, project: Option<&state::ProjectState>) -> bool {
-        self != Page::Project || project.is_some()
     }
 }
 
@@ -301,7 +297,6 @@ impl Workbench {
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
         let collapsed = self.sidebar_collapsed;
-        let project = self.state.read(cx).project.as_ref();
         let dark = cx.theme().is_dark();
         let theme_label = if dark {
             "切换为浅色主题"
@@ -356,28 +351,24 @@ impl Workbench {
                     }),
             )
             .child(
-                SidebarMenu::new().children(
-                    Page::ALL
-                        .into_iter()
-                        .filter(|page| page.shows(project))
-                        .map(|page| {
-                            SidebarMenuItem::new(page.title())
-                                .icon(Icon::new(page.icon()))
-                                .active(self.page == page)
-                                .on_click({
-                                    let view = view.clone();
-                                    move |_, _, cx| {
-                                        view.update(cx, |this, cx| this.select(page, cx))
-                                    }
-                                })
-                        }),
-                ),
+                SidebarMenu::new().children(Page::ALL.into_iter().map(|page| {
+                    SidebarMenuItem::new(page.title())
+                        .icon(Icon::new(page.icon()))
+                        .active(self.page == page)
+                        .on_click({
+                            let view = view.clone();
+                            move |_, _, cx| view.update(cx, |this, cx| this.select(page, cx))
+                        })
+                })),
             )
             .footer(toggle_theme)
     }
 
     fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = self.state.read(cx).refreshing;
+        let (busy, project_open) = {
+            let state = self.state.read(cx);
+            (state.refreshing, state.project.is_some())
+        };
         let title = self.page.title();
 
         h_flex()
@@ -400,7 +391,11 @@ impl Workbench {
                     .ghost()
                     .small()
                     .icon(Icon::new(IconName::FolderOpen))
-                    .tooltip("打开另一个 Cargo 项目")
+                    .tooltip(if project_open {
+                        "打开另一个 Cargo 项目"
+                    } else {
+                        "打开 Cargo 项目"
+                    })
                     .on_click(cx.listener(|this, _, window, cx| this.choose_project(window, cx))),
             )
             .when(self.page == Page::Crates, |this| {
@@ -575,13 +570,34 @@ fn show_failure(window: &mut Window, cx: &mut App, message: &str, output: &[Stri
     });
 }
 
+/// The project's page while no project is open: how to come by one.
+fn no_project(cx: &mut Context<Workbench>) -> AnyElement {
+    widgets::empty_state(
+        gpui_kit::assets::IconName::Package,
+        "还没有打开 Cargo 项目",
+        "在 Cargo 项目里启动 rsup 会自动打开它。",
+    )
+    .content(
+        EmptyContent::new().child(
+            Button::new("choose-project")
+                .primary()
+                .label("选择目录…")
+                .on_click(cx.listener(|this, _, window, cx| this.choose_project(window, cx))),
+        ),
+    )
+    .into_any_element()
+}
+
 impl Render for Workbench {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = match self.page {
             Page::Overview => self.overview.clone().into_any_element(),
             Page::Toolchains => self.toolchains.clone().into_any_element(),
             Page::Crates => self.crates.clone().into_any_element(),
-            Page::Project => self.project.clone().into_any_element(),
+            Page::Project => match self.state.read(cx).project {
+                Some(_) => self.project.clone().into_any_element(),
+                None => no_project(cx),
+            },
             Page::Registry => self.registry.clone().into_any_element(),
             Page::Config => self.config.clone().into_any_element(),
         };
@@ -621,7 +637,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::ui::test_support::{fake_installation, project_state};
+    use crate::ui::test_support::{fake_installation, project_state, snapshot_of};
     use state::LogLine;
 
     /// The window around a state that holds only `log`, in a window of its own.
@@ -734,27 +750,19 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn the_project_is_a_page_of_the_sidebar_only_once_one_is_open(cx: &mut TestAppContext) {
+    fn the_project_page_says_how_to_open_one_until_there_is_one(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let home = fake_installation();
         let state = cx.update(|cx| cx.new(|_| RustState::with_log(Vec::new())));
         let (window, workbench) = around(cx, state.clone());
         cx.run_until_parked();
 
-        assert_eq!(sidebar(window, cx), ["0-0", "0-1", "0-2", "0-3", "0-4"]);
-
-        // Once a project is open, it is the second of the pages.
-        state.update(cx, |state, cx| {
-            state.project = Some(project_state(&home));
-            cx.notify();
-        });
-        cx.run_until_parked();
+        // It is the second of the sidebar's pages from the start, also where no project was
+        // found at start, and then offers to choose a directory.
         assert_eq!(
             sidebar(window, cx),
             ["0-0", "0-1", "0-2", "0-3", "0-4", "0-5"]
         );
-
-        // Picking the one that came shows what the page says of the project.
         window
             .update(cx, |_, window, cx| {
                 window.click(ElementId::Name("0-1".into()), cx);
@@ -764,10 +772,86 @@ mod tests {
         window
             .update(cx, |_, window, cx| {
                 window.render_frame(cx);
+                assert!(window.find("choose-project").visible());
+                assert!(window.try_find("project-path").is_none());
+            })
+            .unwrap();
+
+        // Once a project is open the page shows what the project says of itself, and no longer
+        // how to open one.
+        state.update(cx, |state, cx| {
+            state.project = Some(project_state(&home));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            sidebar(window, cx),
+            ["0-0", "0-1", "0-2", "0-3", "0-4", "0-5"]
+        );
+        assert_eq!(cx.update(|cx| workbench.read(cx).page), Page::Project);
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.try_find("choose-project").is_none());
                 assert!(window.find("project-path").visible());
                 assert!(window.find("check-dependency-updates").visible());
             })
             .unwrap();
+    }
+
+    #[gpui_kit::test]
+    #[cfg(unix)]
+    fn without_rustup_the_toolchains_page_says_how_to_get_it_and_asks_for_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let home = fake_installation();
+        // A rustup that keeps whatever it is asked waiting, so that a job that ran it would show.
+        let rustup = home.join("bin").join("rustup");
+        std::fs::copy(home.join("bin").join("cargo"), &rustup).expect("to write the fake rustup");
+        let state = cx.update(|cx| {
+            cx.new(|_| {
+                let mut state = RustState::with_log(Vec::new());
+                // What is read of a machine without rustup.
+                let mut snapshot = snapshot_of(&home, &[]);
+                snapshot.rustup_program = rustup.clone();
+                snapshot.toolchains = Err("找不到可用的 rustup".into());
+                state.snapshot = Some(snapshot);
+                state
+            })
+        });
+        let (window, workbench) = around(cx, state.clone());
+        workbench.update(cx, |workbench, cx| workbench.select(Page::Toolchains, cx));
+        cx.run_until_parked();
+
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                // The command that installs rustup is there to copy, and nothing is asked of a
+                // rustup that is not there.
+                assert!(window.find("copy-install-command").visible());
+                assert_eq!(window.find("install-toolchain").disabled(), Some(true));
+                window.click("check-updates", cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.update(|cx| state.read(cx).job().is_none()));
+
+        // Once there is a rustup to ask, the page asks it.
+        state.update(cx, |state, cx| {
+            state.snapshot.as_mut().expect("a snapshot").rustup = Some(crate::core::env::Version {
+                release: "1.29.3".into(),
+                short_hash: None,
+                commit_date: None,
+            });
+            cx.notify();
+        });
+        window
+            .update(cx, |_, window, cx| window.click("check-updates", cx))
+            .unwrap();
+        assert!(cx.update(|cx| state.read(cx).job().is_some()));
+
+        std::fs::remove_dir_all(&home).expect("to remove the fake toolchain");
     }
 }
 

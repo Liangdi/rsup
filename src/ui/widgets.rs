@@ -1,10 +1,13 @@
 //! Small pieces more than one page is built from.
 
+use std::path::Path;
+
 use gpui_kit::{
     AnyElement, App, Div, ElementId, SharedString, Stateful,
     component::{
         ActiveTheme, Icon, IconName, Sizable as _,
         button::{Button, ButtonVariants as _},
+        clipboard::Clipboard,
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
         group_box::GroupBox,
         h_flex,
@@ -54,6 +57,34 @@ pub fn loading(cx: &App) -> AnyElement {
             .child(Spinner::new().small())
             .child("正在读取…"),
         cx,
+    )
+}
+
+/// The command that installs rustup, for a machine that has none.
+pub const INSTALL_RUSTUP: &str = "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh";
+
+/// The block that stands in where there is no rustup to ask: where it was looked for, and the
+/// command that installs it, to copy.
+pub fn install_hint(program: &Path, cx: &App) -> impl IntoElement {
+    section(
+        "未检测到 rustup",
+        v_flex()
+            .gap_3()
+            .child(format!(
+                "没有找到可用的 rustup（查找了 {}）。按下面的命令安装后，点右上角的按钮刷新。",
+                program.display()
+            ))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(code(INSTALL_RUSTUP, cx))
+                    .child(
+                        Clipboard::new("copy-install-command")
+                            .value(INSTALL_RUSTUP)
+                            .tooltip("复制安装命令"),
+                    ),
+            ),
     )
 }
 

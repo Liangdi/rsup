@@ -104,6 +104,22 @@ impl Snapshot {
             .join(process::executable("cargo"));
         cargo.is_file().then_some(cargo)
     }
+
+    /// Why there is no cargo to do what `cannot` says, e.g. `无法读取项目`: there is no rustup,
+    /// no toolchain is installed, or none that is has a cargo.
+    pub fn no_cargo(&self, cannot: &str) -> String {
+        if self.rustup.is_none() {
+            return format!(
+                "找不到可用的 rustup，{cannot}。先按“概览”页的命令安装 rustup，再点右上角的按钮刷新"
+            );
+        }
+        let installed =
+            matches!(&self.toolchains, Ok(toolchains) if !toolchains.toolchains.is_empty());
+        if !installed {
+            return format!("还没有安装 Rust 工具链，{cannot}。先在“工具链”页安装一个");
+        }
+        format!("没有找到 cargo：已安装的工具链都不带 cargo，{cannot}")
+    }
 }
 
 /// rustup creates `RUSTUP_HOME` when it is asked about a directory that does not exist, so an
@@ -188,6 +204,66 @@ mod tests {
         assert_eq!(
             env::rustup_version(Path::new("/nonexistent/rsup-no-rustup")),
             None
+        );
+    }
+
+    #[test]
+    fn without_a_cargo_what_is_missing_is_named() {
+        let without_toolchains = || ToolchainSet {
+            toolchains: Vec::new(),
+        };
+        let snapshot = |rustup: Option<&str>, toolchains| Snapshot {
+            paths: env::RustPaths::resolve(None, None, None),
+            rustup_program: PathBuf::new(),
+            rustup: rustup.and_then(env::parse_version_line),
+            host_triple: None,
+            toolchains,
+            crates: Ok(Vec::new()),
+            config: Ok(None),
+            credentials: Ok(None),
+        };
+
+        // A machine without rustup is told how to get it, and so is one with rustup but no
+        // toolchain, whether rustup says so or cannot be asked.
+        assert_eq!(
+            snapshot(None, Err("找不到可用的 rustup".into())).no_cargo("无法读取项目"),
+            "找不到可用的 rustup，无法读取项目。先按“概览”页的命令安装 rustup，再点右上角的按钮刷新"
+        );
+        let no_toolchain = "还没有安装 Rust 工具链，无法读取项目。先在“工具链”页安装一个";
+        assert_eq!(
+            snapshot(
+                Some("rustup 1.29.3 (unknown 2026-11-02)"),
+                Err("RUSTUP_HOME 目录不存在，rustup 尚未初始化".into())
+            )
+            .no_cargo("无法读取项目"),
+            no_toolchain
+        );
+        assert_eq!(
+            snapshot(
+                Some("rustup 1.29.3 (unknown 2026-11-02)"),
+                Ok(without_toolchains())
+            )
+            .no_cargo("无法读取项目"),
+            no_toolchain
+        );
+
+        // Toolchains that are there but have no cargo say that.
+        let with_toolchain = ToolchainSet {
+            toolchains: vec![Toolchain {
+                name: "stable".into(),
+                path: PathBuf::from("/nonexistent/rsup-toolchain"),
+                compiler: None,
+                is_default: true,
+                overrides: vec![],
+            }],
+        };
+        assert_eq!(
+            snapshot(
+                Some("rustup 1.29.3 (unknown 2026-11-02)"),
+                Ok(with_toolchain)
+            )
+            .no_cargo("无法更新全局包"),
+            "没有找到 cargo：已安装的工具链都不带 cargo，无法更新全局包"
         );
     }
 

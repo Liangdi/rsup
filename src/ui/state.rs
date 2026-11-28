@@ -509,7 +509,7 @@ impl RustState {
         };
         let Some(cargo) = snapshot.cargo() else {
             cx.emit(Event::Notice {
-                message: "没有找到 cargo：已安装的工具链都不带 cargo，无法更新全局包".into(),
+                message: snapshot.no_cargo("无法更新全局包"),
                 error: true,
             });
             return;
@@ -579,7 +579,7 @@ impl RustState {
         };
         let (Some(cargo), cargo_home) = (snapshot.cargo(), &snapshot.paths.cargo_home.path) else {
             cx.emit(Event::Notice {
-                message: "没有找到 cargo：已安装的工具链都不带 cargo，无法卸载全局包".into(),
+                message: snapshot.no_cargo("无法卸载全局包"),
                 error: true,
             });
             return;

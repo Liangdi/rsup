@@ -439,7 +439,7 @@ pub fn describe(root: &Path, snapshot: &Snapshot) -> Info {
     let toolchain = toolchain_of(root, snapshot);
     let project = match &toolchain.cargo {
         Some(cargo) => Project::load(root, cargo),
-        None => Err("没有找到 cargo：已安装的工具链都不带 cargo，无法读取项目".into()),
+        None => Err(snapshot.no_cargo("无法读取项目")),
     };
     Info { project, toolchain }
 }
@@ -763,6 +763,33 @@ mod tests {
         assert_eq!(none.channel, "");
         assert!(!none.installed);
         assert_eq!(none.cargo, None);
+
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_project_on_a_machine_without_rust_is_told_what_to_install() {
+        let home = scratch("without-rust");
+        let project = home.join("app");
+        fs::create_dir_all(&project).unwrap();
+        let mut bare = snapshot(Vec::new());
+
+        // Nothing to read it with is said to be just that, not a toolchain without a cargo.
+        bare.toolchains = Err("找不到可用的 rustup".into());
+        assert_eq!(
+            describe(&project, &bare).project.unwrap_err(),
+            "找不到可用的 rustup，无法读取项目。先按“概览”页的命令安装 rustup，再点右上角的按钮刷新"
+        );
+        // rustup on its own is not enough either.
+        bare.rustup = Some(crate::core::env::Version {
+            release: "1.29.3".into(),
+            short_hash: None,
+            commit_date: None,
+        });
+        assert_eq!(
+            describe(&project, &bare).project.unwrap_err(),
+            "还没有安装 Rust 工具链，无法读取项目。先在“工具链”页安装一个"
+        );
 
         fs::remove_dir_all(home).unwrap();
     }

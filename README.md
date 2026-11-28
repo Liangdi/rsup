@@ -64,7 +64,7 @@ rsup 是一个用 Rust 和 GPUI（[gpui-kit](https://crates.io/crates/gpui-kit)�
 
 ### 当前项目
 
-在 Cargo 项目里启动 rsup（在项目或其子目录里运行 `rsup`，或 `rsup <目录>`），或者点窗口右上角的按钮选择项目目录，侧栏会出现「当前项目」：
+在 Cargo 项目里启动 rsup（在项目或其子目录里运行 `rsup`，或 `rsup <目录>`）会自动打开它；不在项目里时，在「当前项目」页点“选择目录”，或点窗口右上角的按钮，选一个项目目录：
 
 - 项目信息：包名和版本、edition、`rust-version`、许可证，以及项目使用的工具链（依次看 `rust-toolchain.toml`、目录覆盖和默认工具链，并标明它是否已安装）
 - 依赖：列出直接依赖的用途（依赖、构建、开发）、来源（crates.io、其他 registry、Git 仓库或本地路径）、版本要求和 `Cargo.lock` 里锁定的版本；向 registry 的稀疏索引查询最新版本，标出可以更新的依赖，版本要求之外的新版本（如新的主版本）单独提示

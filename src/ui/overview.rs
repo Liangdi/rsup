@@ -46,7 +46,7 @@ impl Render for OverviewPage {
             .child(
                 page_body()
                     .when(snapshot.rustup.is_none(), |body| {
-                        body.child(install_hint(&snapshot.rustup_program, cx))
+                        body.child(widgets::install_hint(&snapshot.rustup_program, cx))
                     })
                     .child(versions(snapshot, cx))
                     .child(directories(snapshot, cx))
@@ -54,32 +54,6 @@ impl Render for OverviewPage {
             )
             .into_any_element()
     }
-}
-
-/// The card that stands in for the versions when there is no rustup to ask.
-fn install_hint(program: &Path, cx: &App) -> impl IntoElement {
-    const COMMAND: &str = "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh";
-
-    section(
-        "未检测到 rustup",
-        v_flex()
-            .gap_3()
-            .child(format!(
-                "没有找到可用的 rustup（查找了 {}）。按下面的命令安装后，点右上角的按钮刷新。",
-                program.display()
-            ))
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(code(COMMAND, cx))
-                    .child(
-                        Clipboard::new("copy-install-command")
-                            .value(COMMAND)
-                            .tooltip("复制安装命令"),
-                    ),
-            ),
-    )
 }
 
 fn versions(snapshot: &Snapshot, cx: &App) -> impl IntoElement {

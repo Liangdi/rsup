@@ -112,20 +112,32 @@ impl ToolchainsPage {
     /// The toolchains to list, or the page to show instead of the list.
     fn toolchains<'a>(&self, cx: &'a App) -> Result<&'a [Toolchain], AnyElement> {
         let state = self.state.read(cx);
-        match state.snapshot.as_ref().map(|snapshot| &snapshot.toolchains) {
-            None => Err(widgets::loading(cx)),
-            Some(Err(message)) => Err(widgets::failure(message)),
-            Some(Ok(toolchains)) if toolchains.toolchains.is_empty() => Err(widgets::empty_state(
+        let Some(snapshot) = state.snapshot.as_ref() else {
+            return Err(widgets::loading(cx));
+        };
+        // Without rustup there is nothing to list nor to install with: what installs rustup does.
+        if snapshot.rustup.is_none() {
+            return Err(widgets::install_hint(&snapshot.rustup_program, cx).into_any_element());
+        }
+        match &snapshot.toolchains {
+            Err(message) => Err(widgets::failure(message)),
+            Ok(toolchains) if toolchains.toolchains.is_empty() => Err(widgets::empty_state(
                 IconName::Cpu,
                 "尚未安装工具链",
                 "在上方输入工具链名称（如 stable 或 nightly）即可安装。",
             )
             .into_any_element()),
-            Some(Ok(toolchains)) => Ok(&toolchains.toolchains),
+            Ok(toolchains) => Ok(&toolchains.toolchains),
         }
     }
 
-    fn render_toolbar(&self, outdated: usize, busy: bool, cx: &Context<Self>) -> impl IntoElement {
+    /// The toolbar: nothing can be asked of rustup or installed while it is missing.
+    fn render_toolbar(
+        &self,
+        outdated: usize,
+        blocked: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         h_flex()
             .flex_shrink_0()
             .w_full()
@@ -135,7 +147,7 @@ impl ToolchainsPage {
                 Button::new("check-updates")
                     .small()
                     .label("检查更新")
-                    .disabled(busy)
+                    .disabled(blocked)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state
                             .update(cx, |state, cx| state.check_toolchain_updates(cx))
@@ -147,7 +159,7 @@ impl ToolchainsPage {
                         .small()
                         .outline()
                         .label(format!("全部更新（{outdated}）"))
-                        .disabled(busy)
+                        .disabled(blocked)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state
                                 .update(cx, |state, cx| state.update_every_toolchain(cx))
@@ -155,12 +167,17 @@ impl ToolchainsPage {
                 )
             })
             .child(div().flex_1())
-            .child(Input::new(&self.install).small().w(px(300.)).disabled(busy))
+            .child(
+                Input::new(&self.install)
+                    .small()
+                    .w(px(300.))
+                    .disabled(blocked),
+            )
             .child(
                 Button::new("install-toolchain")
                     .small()
                     .label("安装")
-                    .disabled(busy)
+                    .disabled(blocked)
                     .on_click(cx.listener(|this, _, window, cx| this.install(window, cx))),
             )
     }
@@ -287,6 +304,12 @@ impl Render for ToolchainsPage {
         let cx = &*cx;
         let state = self.state.read(cx);
         let busy = state.job().is_some();
+        // A job leaves nothing to click, and neither does a machine without rustup.
+        let blocked = busy
+            || state
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.rustup.is_none());
         let updates = &state.updates;
         let outdated = updates
             .iter()
@@ -321,7 +344,7 @@ impl Render for ToolchainsPage {
             .child(
                 page_body()
                     .gap_3()
-                    .child(self.render_toolbar(outdated, busy, cx))
+                    .child(self.render_toolbar(outdated, blocked, cx))
                     .children(updates_note(updates, cx))
                     .when_some(self.rejected.as_deref(), |this, message| {
                         this.child(refused(message, cx))
