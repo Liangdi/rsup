@@ -12,9 +12,13 @@ use std::{
 use gpui_kit::{AsyncApp, Context, EventEmitter, WeakEntity};
 
 use crate::core::{
-    self, Choice, CrateUpdate, CrateUpdates, InstalledCrate, Snapshot, ToolchainDetails, Update,
-    config_toml, crate_updates, process::Invocation, registry, toolchain::CHECK_SUCCESS_CODES,
+    self, Cargo, Choice, CrateUpdate, CrateUpdates, Dependency, DependencyUpdate,
+    DependencyUpdates, InstalledCrate, Project, Snapshot, ToolchainDetails, Update,
+    project::{self, Tree, updates},
+    registry,
+    toolchain::CHECK_SUCCESS_CODES,
 };
+use crate::core::{config_toml, crate_updates, process::Invocation};
 
 /// How often the output of a running command is read out.
 const OUTPUT_TICK: Duration = Duration::from_millis(150);
@@ -71,6 +75,21 @@ pub enum LogLine {
     Ended(End),
 }
 
+/// The Cargo project that is open, and what was last read of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectState {
+    /// The directory that was opened.
+    pub root: PathBuf,
+    /// What the project says of itself and of its dependencies, and the toolchain it is built with.
+    pub info: Loadable<project::Info>,
+    /// The dependency tree as `cargo tree` last printed it, or is printing it; `tree_with_dev`
+    /// says whether what the packages are developed with is in it.
+    pub tree: Option<Loadable<Tree>>,
+    pub tree_with_dev: bool,
+    /// What the last check of the registries said; `None` before any was made.
+    pub updates: Option<Loadable<DependencyUpdates>>,
+}
+
 /// How a command ended, and how long it took.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
@@ -109,6 +128,8 @@ enum After {
     ReloadToolchains,
     /// Reads the toolchain updates the command reports.
     Updates,
+    /// Reads the open project again: its lock file just changed.
+    ReloadProject,
 }
 
 /// One command of a job, and what to say about it.
@@ -181,6 +202,12 @@ impl Job {
         self.step.target.as_deref()
     }
 
+    /// The command running now.
+    #[cfg(test)]
+    pub fn command(&self) -> &Invocation {
+        &self.step.invocation
+    }
+
     /// How long the job has been running.
     pub fn elapsed(&self) -> Duration {
         self.started.elapsed()
@@ -204,6 +231,10 @@ pub struct RustState {
     pub crate_updates: Option<Loadable<CrateUpdates>>,
     /// Everything the commands of this session wrote, oldest first.
     pub log: Vec<LogLine>,
+    /// The Cargo project that is open, once one is.
+    pub project: Option<ProjectState>,
+    /// The project to read once the installation has been: it takes the installation's toolchain.
+    opening: Option<PathBuf>,
 }
 
 impl EventEmitter<Event> for RustState {}
@@ -220,6 +251,9 @@ impl RustState {
             updates: Vec::new(),
             crate_updates: None,
             log: Vec::new(),
+            project: None,
+            // A project is found from where rsup was started, but read once the installation is.
+            opening: project::at_start(),
         };
         this.refresh(cx);
         this
@@ -238,6 +272,8 @@ impl RustState {
             updates: Vec::new(),
             crate_updates: None,
             log,
+            project: None,
+            opening: None,
         }
     }
 
@@ -340,6 +376,9 @@ impl RustState {
             this.snapshot = Some(snapshot);
             this.refreshing = false;
             this.measure_disk_usage(cx);
+            if let Some(root) = this.opening.take() {
+                this.open_project(root, cx);
+            }
         });
     }
 
@@ -551,6 +590,247 @@ impl RustState {
                 format!("{name} 已卸载"),
                 After::Reload,
                 core::crates_meta::uninstall(&cargo, cargo_home, name),
+            ),
+            SUCCESS,
+            cx,
+        );
+    }
+
+    /// Makes the Cargo project in `root` the open one, and reads it in the background.
+    pub fn open_project(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        self.project = Some(ProjectState {
+            root,
+            info: Loadable::Loading,
+            tree: None,
+            tree_with_dev: true,
+            updates: None,
+        });
+        self.read_project(false, cx);
+    }
+
+    /// Reads the open project again in the background: what it depends on, and the versions its
+    /// lock file holds for them.
+    ///
+    /// The dependency tree follows, once it is looked at. A check that was made knew other
+    /// versions, so it is made again.
+    pub fn refresh_project(&mut self, cx: &mut Context<Self>) {
+        self.read_project(true, cx);
+    }
+
+    fn read_project(&mut self, again: bool, cx: &mut Context<Self>) {
+        let Some(open) = self.project.as_mut() else {
+            return;
+        };
+        open.info = Loadable::Loading;
+        open.tree = None;
+        let check_again = again && open.updates.take().is_some();
+        cx.notify();
+        let Some(snapshot) = self.snapshot.clone() else {
+            // It takes the installation's toolchain to read a project: once there is one.
+            self.opening = Some(open.root.clone());
+            return;
+        };
+        let root = open.root.clone();
+        load(
+            cx,
+            move || project::describe(&root, &snapshot),
+            move |this, info, cx| {
+                let Some(open) = this.project.as_mut() else {
+                    return;
+                };
+                open.info = Loadable::Loaded(info);
+                if check_again {
+                    this.check_dependency_updates(cx);
+                }
+            },
+        );
+    }
+
+    /// Reads the dependency tree of the open project, with or without what its packages are
+    /// developed with, unless that is what was read.
+    pub fn ensure_tree(&mut self, with_dev: bool, cx: &mut Context<Self>) {
+        let (cargo, project) = match self.ready_project() {
+            Some(ready) => ready,
+            None => return,
+        };
+        if let Some(open) = self.project.as_mut()
+            && open.tree.is_some()
+            && open.tree_with_dev == with_dev
+        {
+            return;
+        }
+        if let Some(open) = self.project.as_mut() {
+            open.tree = Some(Loadable::Loading);
+            open.tree_with_dev = with_dev;
+        }
+        cx.notify();
+        load(
+            cx,
+            move || {
+                let cargo = cargo.ok_or_else(|| {
+                    "没有找到 cargo：已安装的工具链都不带 cargo，无法读取依赖树".to_string()
+                })?;
+                project.tree(&cargo, with_dev)
+            },
+            |this, tree, _| {
+                if let Some(open) = this.project.as_mut() {
+                    open.tree = Some(match tree {
+                        Ok(tree) => Loadable::Loaded(tree),
+                        Err(message) => Loadable::Failed(message),
+                    });
+                }
+            },
+        );
+    }
+
+    /// Asks the registries which dependencies of the open project have a newer version.
+    pub fn check_dependency_updates(&mut self, cx: &mut Context<Self>) {
+        let Some((_, project)) = self.ready_project() else {
+            return;
+        };
+        let global = self.installation_config();
+        if let Some(open) = self.project.as_mut() {
+            open.updates = Some(Loadable::Loading);
+        }
+        cx.notify();
+        load(
+            cx,
+            move || {
+                let config = project::configuration(&project.root, global.as_ref());
+                updates::check(&project, config.as_ref())
+            },
+            |this, found, _| {
+                if let Some(open) = this.project.as_mut() {
+                    open.updates = Some(match found {
+                        Ok(found) => Loadable::Loaded(found),
+                        Err(message) => Loadable::Failed(message),
+                    });
+                }
+            },
+        );
+    }
+
+    /// The open project as it was last read, and the cargo that works in it; `None` while it is
+    /// being read, and when it could not be read.
+    fn ready_project(&self) -> Option<(Option<Cargo>, Project)> {
+        let open = self.project.as_ref()?;
+        let info = match &open.info {
+            Loadable::Loaded(info) => info,
+            _ => return None,
+        };
+        let project = info.project.clone().ok()?;
+        Some((info.toolchain.cargo.clone(), project))
+    }
+
+    /// What the last check said of each dependency of the open project.
+    fn checked(&self) -> (&[Dependency], &[DependencyUpdate]) {
+        const NOTHING: (&[Dependency], &[DependencyUpdate]) = (&[], &[]);
+        let Some(open) = &self.project else {
+            return NOTHING;
+        };
+        match (&open.info, &open.updates) {
+            (Loadable::Loaded(info), Some(Loadable::Loaded(found))) => match &info.project {
+                Ok(project) => (&project.dependencies, &found.found),
+                Err(_) => NOTHING,
+            },
+            _ => NOTHING,
+        }
+    }
+
+    /// The dependencies the last check found a newer version for, in the order they are listed.
+    ///
+    /// A dependency that is no longer locked at the version it was when the registry was asked is
+    /// left out: what the registry said then is no longer what it would say.
+    pub fn outdated_dependencies(&self) -> impl Iterator<Item = (&Dependency, &DependencyUpdate)> {
+        let (dependencies, found) = self.checked();
+        dependencies.iter().filter_map(move |dependency| {
+            let update = found.iter().find(|update| update.is_about(dependency))?;
+            let locked = dependency.locked.as_deref()?;
+            update.update_for(locked).map(|_| (dependency, update))
+        })
+    }
+
+    /// What the last check said of `dependency`, while it is locked at the version it was then.
+    pub fn dependency_update(&self, dependency: &Dependency) -> Option<&DependencyUpdate> {
+        let (_, found) = self.checked();
+        found.iter().find(|update| update.is_about(dependency))
+    }
+
+    /// Brings up to date the dependencies of the open project that the last check found newer
+    /// versions for, one after the other, each as far as its requirement admits.
+    ///
+    /// `only` names the ones to bring up to date; every one with a newer version when it is
+    /// `None`. The job stops at the first that is not updated, leaving the rest as they are.
+    pub fn update_dependencies(&mut self, only: Option<&[String]>, cx: &mut Context<Self>) {
+        let outdated: Vec<(&Dependency, &DependencyUpdate)> = self
+            .outdated_dependencies()
+            .filter(|(dependency, _)| only.is_none_or(|only| only.contains(&dependency.name)))
+            .collect();
+        if outdated.is_empty() {
+            return;
+        }
+        let Some((cargo, project)) = self.ready_project() else {
+            return;
+        };
+        let Some(cargo) = cargo else {
+            cx.emit(Event::Notice {
+                message: "没有找到 cargo：已安装的工具链都不带 cargo，无法更新依赖".into(),
+                error: true,
+            });
+            return;
+        };
+        let mut steps = Vec::with_capacity(outdated.len());
+        for (dependency, update) in &outdated {
+            let locked = dependency.locked.as_deref().unwrap_or_default();
+            let next = update.update_for(locked).unwrap_or_default();
+            steps.push(Step {
+                heading: format!("更新 {} {locked} → {next}", dependency.name),
+                target: Some(dependency.name.clone()),
+                invocation: updates::update(&cargo, &project, dependency),
+            });
+        }
+        let (subject, done) = match steps.as_slice() {
+            [] => return,
+            [only] => (
+                only.heading.clone(),
+                format!("{} 已更新", only.target.clone().unwrap_or_default()),
+            ),
+            many => (
+                "更新依赖".to_string(),
+                format!("{} 个依赖已更新", many.len()),
+            ),
+        };
+        self.run(
+            Task {
+                subject,
+                done,
+                after: After::ReloadProject,
+                steps,
+            },
+            SUCCESS,
+            cx,
+        );
+    }
+
+    /// Brings every package of the open project's lock file up to date, as far as the manifests
+    /// admit.
+    pub fn update_every_dependency(&mut self, cx: &mut Context<Self>) {
+        let Some((cargo, project)) = self.ready_project() else {
+            return;
+        };
+        let Some(cargo) = cargo else {
+            cx.emit(Event::Notice {
+                message: "没有找到 cargo：已安装的工具链都不带 cargo，无法更新依赖".into(),
+                error: true,
+            });
+            return;
+        };
+        self.run(
+            Task::one(
+                "更新全部依赖".into(),
+                "Cargo.lock 里的依赖已全部更新".into(),
+                After::ReloadProject,
+                updates::update_all(&cargo, &project.root),
             ),
             SUCCESS,
             cx,
@@ -1034,6 +1314,8 @@ impl RustState {
             }
             // A command that was cancelled may already have changed part of the installation.
             After::Reload if succeeded || job.cancelled => self.refresh(cx),
+            // … or, for a project, part of its lock file.
+            After::ReloadProject if succeeded || job.cancelled => self.refresh_project(cx),
             After::ReloadToolchains if succeeded || job.cancelled => {
                 self.updates.clear();
                 self.refresh(cx);
@@ -1091,6 +1373,11 @@ impl RustState {
     /// The Cargo configuration as a table, for the parts of it read straight from there.
     fn config_table(snapshot: &Snapshot) -> Option<toml::Table> {
         snapshot.config.as_ref().ok()?.as_ref()?.table()
+    }
+
+    /// The installation's own Cargo configuration, as a table.
+    fn installation_config(&self) -> Option<toml::Table> {
+        Self::config_table(self.snapshot.as_ref()?)
     }
 }
 
@@ -1232,10 +1519,12 @@ fn load<T: Send + 'static>(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
     use super::*;
-    use crate::ui::test_support::{fake_installation, snapshot_of};
+    use crate::ui::test_support::{fake_installation, project_state, snapshot_of};
 
     #[test]
     fn elapsed_time_reads_like_a_clock() {
@@ -1726,6 +2015,201 @@ mod tests {
                 Some("starship".into()),
                 Vec::new(),
             )
+        );
+
+        std::fs::remove_dir_all(&home).expect("to remove the fake toolchain");
+    }
+
+    /// A state that holds the project of `project_state`, whose events are kept.
+    fn with_project(
+        cx: &mut TestAppContext,
+        home: &Path,
+    ) -> (Entity<RustState>, Entity<Vec<Event>>) {
+        let (state, events) = watched(cx);
+        state.update(cx, |state, cx| {
+            state.snapshot = Some(snapshot_of(home, &[]));
+            state.project = Some(project_state(home));
+            cx.notify();
+        });
+        (state, events)
+    }
+
+    /// What is offered as an update, as `(dependency, version)`, in the order of the list.
+    fn offered_dependencies(
+        state: &Entity<RustState>,
+        cx: &mut TestAppContext,
+    ) -> Vec<(String, String)> {
+        state.read_with(cx, |state, _| {
+            state
+                .outdated_dependencies()
+                .map(|(dependency, update)| {
+                    (
+                        dependency.name.clone(),
+                        update
+                            .update_for(dependency.locked.as_deref().unwrap_or_default())
+                            .unwrap_or_default()
+                            .to_string(),
+                    )
+                })
+                .collect()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn an_update_is_offered_for_as_long_as_the_dependency_is_locked_where_it_was_when_asked_about(
+        cx: &mut TestAppContext,
+    ) {
+        let home = fake_installation();
+        let (state, _) = with_project(cx, &home);
+        assert_eq!(
+            offered_dependencies(&state, cx),
+            [
+                ("anyhow".into(), "1.0.105".into()),
+                ("serde".into(), "1.0.229".into())
+            ]
+        );
+
+        // What was said of one that has nothing to update to is still said of it.
+        let latest = |cx: &mut TestAppContext, name: &str| {
+            state.read_with(cx, |state, _| {
+                let project = match &state.project.as_ref().unwrap().info {
+                    Loadable::Loaded(info) => info.project.as_ref().unwrap(),
+                    _ => unreachable!(),
+                };
+                let dependency = project
+                    .dependencies
+                    .iter()
+                    .find(|d| d.name == name)
+                    .unwrap();
+                state
+                    .dependency_update(dependency)
+                    .map(|update| update.latest.clone())
+            })
+        };
+        assert_eq!(latest(cx, "serde"), Some(Some("2.0.1".into())));
+        assert_eq!(latest(cx, "anyhow"), Some(None));
+        // Nothing is asked of a dependency no registry has.
+        assert_eq!(latest(cx, "pathdep"), None);
+
+        // anyhow was brought up to date by another hand: what the registry said then is not what
+        // it would say now.
+        state.update(cx, |state, cx| {
+            let project = match &mut state.project.as_mut().unwrap().info {
+                Loadable::Loaded(info) => info.project.as_mut().unwrap(),
+                _ => unreachable!(),
+            };
+            project.dependencies[0].locked = Some("1.0.105".into());
+            cx.notify();
+        });
+        assert_eq!(
+            offered_dependencies(&state, cx),
+            [("serde".into(), "1.0.229".into())]
+        );
+
+        // While the registries are being asked again, nothing is offered.
+        state.update(cx, |state, cx| {
+            state.project.as_mut().unwrap().updates = Some(Loadable::Loading);
+            cx.notify();
+        });
+        assert_eq!(
+            offered_dependencies(&state, cx),
+            Vec::<(String, String)>::new()
+        );
+
+        // Nor once no project is open.
+        state.update(cx, |state, cx| {
+            state.project = None;
+            cx.notify();
+        });
+        assert_eq!(
+            offered_dependencies(&state, cx),
+            Vec::<(String, String)>::new()
+        );
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn only_the_dependencies_named_are_updated_in_the_order_they_are_listed(
+        cx: &mut TestAppContext,
+    ) {
+        let home = fake_installation();
+        let asked = |cx: &mut TestAppContext, only: Option<&[String]>| {
+            let (state, _) = with_project(cx, &home);
+            state.update(cx, |state, cx| state.update_dependencies(only, cx));
+            state
+        };
+
+        // Those named, in the order of the list rather than of the names; one with nothing to
+        // update to, or no registry to ask, is passed over.
+        let state = asked(
+            cx,
+            Some(&["serde".into(), "pathdep".into(), "anyhow".into()]),
+        );
+        assert_eq!(
+            state.read_with(cx, |state, _| plan(state)),
+            (
+                "正在更新依赖（1/2）".into(),
+                Some("anyhow".into()),
+                vec![("更新 serde 1.0.200 → 1.0.229".into(), Some("serde".into()))]
+            )
+        );
+        // The command names the dependency, runs in the project, and has cargo run the rustc of
+        // its toolchain.
+        assert_eq!(
+            state.read_with(cx, |state, _| state.job().unwrap().step.invocation.clone()),
+            Invocation::new(
+                home.join("bin").join("cargo").as_path(),
+                &["update", "-p", "anyhow"]
+            )
+            .with_env("RUSTC", home.join("bin").join("rustc"))
+            .in_directory("/work/app")
+        );
+
+        // Every dependency with a newer version when none is named.
+        assert_eq!(
+            asked(cx, None).read_with(cx, |state, _| plan(state)),
+            (
+                "正在更新依赖（1/2）".into(),
+                Some("anyhow".into()),
+                vec![("更新 serde 1.0.200 → 1.0.229".into(), Some("serde".into()))]
+            )
+        );
+
+        // One dependency makes a job of one command, which the status bar names as such.
+        let state = asked(cx, Some(&["serde".into()]));
+        assert_eq!(
+            state.read_with(cx, |state, _| plan(state)),
+            (
+                "正在更新 serde 1.0.200 → 1.0.229".into(),
+                Some("serde".into()),
+                Vec::new()
+            )
+        );
+        // One that is not locked, or has nothing newer, starts nothing.
+        for only in [["tool"], ["old"], ["pathdep"]] {
+            let only: Vec<String> = only.iter().map(|name| name.to_string()).collect();
+            assert!(asked(cx, Some(&only)).read_with(cx, |state, _| state.job().is_none()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn updating_everything_is_one_cargo_update_in_the_project(cx: &mut TestAppContext) {
+        let home = fake_installation();
+        let (state, _) = with_project(cx, &home);
+
+        state.update(cx, |state, cx| state.update_every_dependency(cx));
+
+        let job = state.read_with(cx, |state, _| {
+            let job = state.job().expect("a job to have started");
+            (job.title(), job.step.invocation.clone())
+        });
+        assert_eq!(job.0, "正在更新全部依赖");
+        assert_eq!(
+            job.1,
+            Invocation::new(home.join("bin").join("cargo").as_path(), &["update"])
+                .with_env("RUSTC", home.join("bin").join("rustc"))
+                .in_directory("/work/app")
         );
 
         std::fs::remove_dir_all(&home).expect("to remove the fake toolchain");

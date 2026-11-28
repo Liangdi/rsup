@@ -3,6 +3,7 @@
 mod config;
 mod crates;
 mod overview;
+mod project;
 mod registry;
 mod state;
 mod terminal;
@@ -10,8 +11,8 @@ mod toolchains;
 mod widgets;
 
 use gpui_kit::{
-    App, AppContext as _, Bounds, Context, Entity, FontWeight, Pixels, Point, Styled, Subscription,
-    TitlebarOptions, Window, WindowBounds, WindowOptions,
+    App, AppContext as _, Bounds, Context, Entity, FontWeight, PathPromptOptions, Pixels, Point,
+    Styled, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
     component::{
         ActiveTheme, Icon, IconName, Selectable as _, Sizable as _, Theme, ThemeMode, WindowExt,
         button::{Button, ButtonVariants as _},
@@ -36,6 +37,7 @@ use crate::core::RegistrySource;
 use config::ConfigPage;
 use crates::CratesPage;
 use overview::OverviewPage;
+use project::ProjectPage;
 use registry::RegistryPage;
 use state::{DirSize, Event, Loadable, Outcome, RustState, format_elapsed};
 use terminal::TerminalView;
@@ -49,6 +51,8 @@ const TERMINAL_HEIGHT: Pixels = px(280.);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
     Overview,
+    /// The Cargo project that is open; one of the pages only once there is one.
+    Project,
     Toolchains,
     Crates,
     Registry,
@@ -56,8 +60,9 @@ enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 5] = [
+    const ALL: [Page; 6] = [
         Page::Overview,
+        Page::Project,
         Page::Toolchains,
         Page::Crates,
         Page::Registry,
@@ -67,6 +72,7 @@ impl Page {
     fn title(self) -> &'static str {
         match self {
             Page::Overview => "概览",
+            Page::Project => "当前项目",
             Page::Toolchains => "工具链",
             Page::Crates => "全局包",
             Page::Registry => "Registry",
@@ -77,11 +83,17 @@ impl Page {
     fn icon(self) -> Icon {
         match self {
             Page::Overview => Icon::new(IconName::LayoutDashboard),
+            Page::Project => Icon::new(gpui_kit::assets::IconName::Package),
             Page::Toolchains => Icon::new(IconName::Cpu),
             Page::Crates => Icon::new(IconName::SquareTerminal),
             Page::Registry => Icon::new(gpui_kit::assets::IconName::KeyRound),
             Page::Config => Icon::new(IconName::Settings),
         }
+    }
+
+    /// Whether the page is one of the sidebar's: the project's only once a project is open.
+    fn shows(self, project: Option<&state::ProjectState>) -> bool {
+        self != Page::Project || project.is_some()
     }
 }
 
@@ -132,6 +144,7 @@ pub struct Workbench {
     overview: Entity<OverviewPage>,
     toolchains: Entity<ToolchainsPage>,
     crates: Entity<CratesPage>,
+    project: Entity<ProjectPage>,
     registry: Entity<RegistryPage>,
     config: Entity<ConfigPage>,
     terminal: Entity<TerminalView>,
@@ -152,6 +165,7 @@ impl Workbench {
         let overview = cx.new(|cx| OverviewPage::new(&state, cx));
         let toolchains = cx.new(|cx| ToolchainsPage::new(&state, window, cx));
         let crates = cx.new(|cx| CratesPage::new(&state, window, cx));
+        let project = cx.new(|cx| ProjectPage::new(&state, window, cx));
         let registry = cx.new(|cx| RegistryPage::new(&state, window, cx));
         let config = cx.new(|cx| ConfigPage::new(&state, window, cx));
 
@@ -163,6 +177,7 @@ impl Workbench {
             overview,
             toolchains,
             crates,
+            project,
             registry,
             config,
             terminal,
@@ -203,8 +218,52 @@ impl Workbench {
         }
     }
 
+    /// Reads the installation again, and the project with it when one is open.
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.state.update(cx, |state, cx| state.refresh(cx));
+        self.state.update(cx, |state, cx| {
+            state.refresh(cx);
+            state.refresh_project(cx);
+        });
+    }
+
+    /// Lets the user pick the directory of a Cargo project, and makes it the open one.
+    fn choose_project(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择 Cargo 项目的目录".into()),
+        });
+        let state = self.state.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            // `Ok(None)`: the user thought better of it.
+            let Some(path) = picked
+                .await
+                .ok()
+                .and_then(|picked| picked.ok())
+                .flatten()
+                .and_then(|paths| paths.into_iter().next())
+            else {
+                return;
+            };
+            _ = this.update(cx, |this, cx| {
+                let opened = crate::core::project::find(&path);
+                state.update(cx, |state, cx| match &opened {
+                    Some(root) => state.open_project(root.clone(), cx),
+                    None => cx.emit(Event::Notice {
+                        message: format!(
+                            "{} 不是 Cargo 项目：它和它的上级目录里都没有 Cargo.toml",
+                            path.display()
+                        ),
+                        error: true,
+                    }),
+                });
+                if opened.is_some() {
+                    this.select(Page::Project, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Shows what the state reports: how a command ended, or how a change went.
@@ -242,6 +301,7 @@ impl Workbench {
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
         let collapsed = self.sidebar_collapsed;
+        let project = self.state.read(cx).project.as_ref();
         let dark = cx.theme().is_dark();
         let theme_label = if dark {
             "切换为浅色主题"
@@ -296,15 +356,22 @@ impl Workbench {
                     }),
             )
             .child(
-                SidebarMenu::new().children(Page::ALL.into_iter().map(|page| {
-                    SidebarMenuItem::new(page.title())
-                        .icon(Icon::new(page.icon()))
-                        .active(self.page == page)
-                        .on_click({
-                            let view = view.clone();
-                            move |_, _, cx| view.update(cx, |this, cx| this.select(page, cx))
-                        })
-                })),
+                SidebarMenu::new().children(
+                    Page::ALL
+                        .into_iter()
+                        .filter(|page| page.shows(project))
+                        .map(|page| {
+                            SidebarMenuItem::new(page.title())
+                                .icon(Icon::new(page.icon()))
+                                .active(self.page == page)
+                                .on_click({
+                                    let view = view.clone();
+                                    move |_, _, cx| {
+                                        view.update(cx, |this, cx| this.select(page, cx))
+                                    }
+                                })
+                        }),
+                ),
             )
             .footer(toggle_theme)
     }
@@ -328,6 +395,14 @@ impl Workbench {
                     .font_weight(FontWeight::MEDIUM),
             )
             .child(div().flex_1())
+            .child(
+                Button::new("open-project")
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(IconName::FolderOpen))
+                    .tooltip("打开另一个 Cargo 项目")
+                    .on_click(cx.listener(|this, _, window, cx| this.choose_project(window, cx))),
+            )
             .when(self.page == Page::Crates, |this| {
                 this.child(
                     div()
@@ -506,6 +581,7 @@ impl Render for Workbench {
             Page::Overview => self.overview.clone().into_any_element(),
             Page::Toolchains => self.toolchains.clone().into_any_element(),
             Page::Crates => self.crates.clone().into_any_element(),
+            Page::Project => self.project.clone().into_any_element(),
             Page::Registry => self.registry.clone().into_any_element(),
             Page::Config => self.config.clone().into_any_element(),
         };
@@ -540,21 +616,30 @@ impl Render for Workbench {
 #[cfg(test)]
 mod tests {
     use gpui_kit::{
-        AnyWindowHandle, App, Bounds, Entity, Pixels, Point, TestAppContext, Window, WindowBounds,
-        WindowOptions, point, px, size, test::TestWindowExt,
+        AnyWindowHandle, App, Bounds, ElementId, Entity, Pixels, Point, TestAppContext, Window,
+        WindowBounds, WindowOptions, point, px, size, test::TestWindowExt,
     };
 
     use super::*;
+    use crate::ui::test_support::{fake_installation, project_state};
     use state::LogLine;
 
     /// The window around a state that holds only `log`, in a window of its own.
     fn open(cx: &mut TestAppContext, log: Vec<LogLine>) -> (AnyWindowHandle, Entity<Workbench>) {
+        let state = cx.update(|cx| cx.new(|_| RustState::with_log(log)));
+        around(cx, state)
+    }
+
+    /// The window around `state`, in a window of its own.
+    fn around(
+        cx: &mut TestAppContext,
+        state: Entity<RustState>,
+    ) -> (AnyWindowHandle, Entity<Workbench>) {
         cx.update(|cx| {
             let bounds = Bounds {
                 origin: Point::default(),
                 size: size(px(900.), px(640.)),
             };
-            let state = cx.new(|_| RustState::with_log(log));
             let (window, workbench) = gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -630,6 +715,60 @@ mod tests {
             })
             .unwrap();
     }
+    /// The items the sidebar lists, once a frame is drawn, by the names the sidebar gives them:
+    /// `0-0`, `0-1` and so on.
+    fn sidebar(window: AnyWindowHandle, cx: &mut TestAppContext) -> Vec<String> {
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                (0..8)
+                    .filter(|ix| {
+                        window
+                            .try_find(ElementId::Name(format!("0-{ix}").into()))
+                            .is_some()
+                    })
+                    .map(|ix| format!("0-{ix}"))
+                    .collect()
+            })
+            .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn the_project_is_a_page_of_the_sidebar_only_once_one_is_open(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let home = fake_installation();
+        let state = cx.update(|cx| cx.new(|_| RustState::with_log(Vec::new())));
+        let (window, workbench) = around(cx, state.clone());
+        cx.run_until_parked();
+
+        assert_eq!(sidebar(window, cx), ["0-0", "0-1", "0-2", "0-3", "0-4"]);
+
+        // Once a project is open, it is the second of the pages.
+        state.update(cx, |state, cx| {
+            state.project = Some(project_state(&home));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            sidebar(window, cx),
+            ["0-0", "0-1", "0-2", "0-3", "0-4", "0-5"]
+        );
+
+        // Picking the one that came shows what the page says of the project.
+        window
+            .update(cx, |_, window, cx| {
+                window.click(ElementId::Name("0-1".into()), cx);
+            })
+            .unwrap();
+        assert_eq!(cx.update(|cx| workbench.read(cx).page), Page::Project);
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.find("project-path").visible());
+                assert!(window.find("check-dependency-updates").visible());
+            })
+            .unwrap();
+    }
 }
 
 /// For the tests: an installation that is nobody's.
@@ -638,7 +777,12 @@ pub(crate) mod test_support {
     use std::path::{Path, PathBuf};
 
     use crate::core::env::RustPaths;
-    use crate::core::{CrateSource, Dir, InstalledCrate, Snapshot, Toolchain, ToolchainSet};
+    use crate::core::project::{self, Kind, Origin, Package, tree};
+    use crate::core::{
+        Cargo, CrateSource, Dependency, DependencyUpdate, DependencyUpdates, Dir, InstalledCrate,
+        Project, Snapshot, Toolchain, ToolchainSet, ToolchainUse,
+    };
+    use crate::ui::state::{Loadable, ProjectState};
 
     /// A directory that plays a Rust installation, a new one every time: the one toolchain it
     /// holds has a `bin/cargo` that keeps whatever it is asked for waiting.
@@ -701,5 +845,130 @@ pub(crate) mod test_support {
             config: Ok(None),
             credentials: Ok(None),
         }
+    }
+
+    /// What `cargo tree` printed of the project of `project_state`: ten rows of nine packages,
+    /// `proc-macro2` hanging in the tree twice.
+    pub const TREE: &str = "\
+0 app v0.3.1 (/work/app)
+1 anyhow v1.0.100
+1 pathdep v0.1.0 (/work/local/pathdep)
+1 serde v1.0.200
+2 serde_core v1.0.200
+2 serde_derive v1.0.200 (proc-macro)
+3 proc-macro2 v1.0.97
+3 quote v1.0.40
+4 proc-macro2 v1.0.97 (*)
+1 tool v1.0.0 (sparse+https://git.example.com/cargo/)
+";
+
+    /// An open project `app` 0.3.1 with five dependencies, as the state holds it after a check of
+    /// the registries: `anyhow` and `serde` have a newer version, and `serde` a newer major one.
+    /// Its toolchain's cargo is the fake one in `home`.
+    pub fn project_state(home: &Path) -> ProjectState {
+        let dependency = |name: &str,
+                          requirement: &str,
+                          locked: Option<&str>,
+                          kinds: &[Kind],
+                          origin: Origin| {
+            Dependency {
+                name: name.into(),
+                requirement: requirement.into(),
+                kinds: kinds.to_vec(),
+                origin,
+                members: vec!["app".into()],
+                locked: locked.map(str::to_string),
+            }
+        };
+        let package = Package {
+            name: "app".into(),
+            version: "0.3.1".into(),
+            edition: "2024".into(),
+            rust_version: Some("1.85".into()),
+            license: Some("MIT".into()),
+            manifest: PathBuf::from("/work/app/Cargo.toml"),
+        };
+        let said = |name: &str,
+                    requirement: &str,
+                    locked: Option<&str>,
+                    compatible: &str,
+                    latest: Option<&str>| {
+            DependencyUpdate {
+                name: name.into(),
+                requirement: requirement.into(),
+                locked: locked.map(str::to_string),
+                compatible: Some(compatible.into()),
+                latest: latest.map(str::to_string),
+            }
+        };
+        ProjectState {
+            root: PathBuf::from("/work/app"),
+            info: Loadable::Loaded(project::Info {
+                project: Ok(Project {
+                    root: PathBuf::from("/work/app"),
+                    workspace_root: PathBuf::from("/work/app"),
+                    package: Some(package.clone()),
+                    members: vec![package],
+                    dependencies: vec![
+                        dependency(
+                            "anyhow",
+                            "^1",
+                            Some("1.0.100"),
+                            &[Kind::Normal],
+                            Origin::CratesIo,
+                        ),
+                        dependency("pathdep", "*", Some("0.1.0"), &[Kind::Normal], Origin::Path),
+                        dependency(
+                            "serde",
+                            "^1.0",
+                            Some("1.0.200"),
+                            &[Kind::Normal, Kind::Dev],
+                            Origin::CratesIo,
+                        ),
+                        dependency(
+                            "tool",
+                            "^1.0",
+                            None,
+                            &[Kind::Build],
+                            Origin::Registry {
+                                source: "sparse+https://git.example.com/cargo/".into(),
+                            },
+                        ),
+                        dependency("old", "^3", Some("3.0.0"), &[Kind::Dev], Origin::CratesIo),
+                    ],
+                    lock: None,
+                    msrv: Some(semver::Version::parse("1.85.0").unwrap()),
+                }),
+                toolchain: ToolchainUse {
+                    name: "stable-aarch64-apple-darwin".into(),
+                    channel: "stable".into(),
+                    rustc: Some("1.100.0".into()),
+                    chosen_by: None,
+                    installed: true,
+                    cargo: Some(Cargo {
+                        program: home.join("bin").join("cargo"),
+                        rustc: Some(home.join("bin").join("rustc")),
+                    }),
+                },
+            }),
+            tree: None,
+            tree_with_dev: true,
+            updates: Some(Loadable::Loaded(DependencyUpdates {
+                found: vec![
+                    said("anyhow", "^1", Some("1.0.100"), "1.0.105", None),
+                    said("serde", "^1.0", Some("1.0.200"), "1.0.229", Some("2.0.1")),
+                    said("tool", "^1.0", None, "1.2.0", None),
+                    said("old", "^3", Some("3.0.0"), "3.0.0", None),
+                ],
+                checked: 4,
+                skipped: 1,
+                failed: Vec::new(),
+            })),
+        }
+    }
+
+    /// The dependency tree of the project, as it was read.
+    pub fn dependency_tree() -> tree::Tree {
+        tree::parse(TREE, true)
     }
 }

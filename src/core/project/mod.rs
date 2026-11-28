@@ -1,0 +1,1167 @@
+//! A Cargo project that is open: the toolchain it is built with, what its packages depend on, and
+//! what its lock file holds.
+//!
+//! Reading a project leaves it as it is. Cargo is asked with `--no-deps` and `--locked`, so a
+//! project without a lock file, or with one its manifests moved past, is reported rather than
+//! written: the commands that update dependencies are the only ones that change its files.
+
+pub mod lockfile;
+pub mod metadata;
+pub mod tree;
+pub mod updates;
+
+use std::{
+    cmp::Ordering,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use semver::Version;
+use toml::Value;
+use url::Url;
+
+use super::{
+    Snapshot, Toolchain, ToolchainSet, crate_updates,
+    process::{self, Invocation},
+};
+pub use lockfile::LockFile;
+pub use metadata::Package;
+pub use tree::Tree;
+pub use updates::{DependencyUpdate, DependencyUpdates};
+
+/// How long `cargo metadata` may take: it reads the manifests of the workspace and nothing else.
+const TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How a package uses one of its dependencies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    /// To build, or to run.
+    Normal,
+    /// To build its build script.
+    Build,
+    /// To develop, to test or to document it.
+    Dev,
+}
+
+impl Kind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "依赖",
+            Self::Build => "构建",
+            Self::Dev => "开发",
+        }
+    }
+}
+
+/// Where a dependency comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin {
+    /// crates.io, whichever index the configuration puts in its place.
+    CratesIo,
+    /// Another registry, by the source cargo names it: `sparse+…` where its index can be asked.
+    Registry { source: String },
+    /// A git repository.
+    Git(String),
+    /// A local directory.
+    Path,
+}
+
+impl Origin {
+    /// What it is called in a list: `crates.io`, `git`, `path`, or the registry's host.
+    pub fn label(&self) -> String {
+        match self {
+            Self::CratesIo => "crates.io".to_string(),
+            Self::Registry { source } => {
+                let address = source
+                    .split_once('+')
+                    .map_or(source.as_str(), |(_, address)| address);
+                Url::parse(address)
+                    .ok()
+                    .and_then(|url| url.host_str().map(str::to_string))
+                    .unwrap_or_else(|| address.to_string())
+            }
+            Self::Git(_) => "git".to_string(),
+            Self::Path => "path".to_string(),
+        }
+    }
+
+    /// Where it lives, beyond what it is called: a repository, or a registry's address.
+    pub fn location(&self) -> Option<String> {
+        match self {
+            Self::CratesIo | Self::Path => None,
+            Self::Registry { source } | Self::Git(source) => Some(source.clone()),
+        }
+    }
+}
+
+/// One dependency of the project, asked for under one requirement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dependency {
+    pub name: String,
+    /// What the manifest asks for, as cargo spells it: `^1.0`, `*`.
+    pub requirement: String,
+    /// The ways it is used, each once.
+    pub kinds: Vec<Kind>,
+    pub origin: Origin,
+    /// The names of the packages that depend on it, each once.
+    pub members: Vec<String>,
+    /// The version the lock file holds for it; `None` when it holds none.
+    pub locked: Option<String>,
+}
+
+/// An open project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Project {
+    /// The directory that was opened, which holds the `Cargo.toml` the project was found by.
+    pub root: PathBuf,
+    /// The directory of the workspace's own `Cargo.toml`: `root`, or one above it.
+    pub workspace_root: PathBuf,
+    /// The package whose manifest was opened; `None` when it only defines a workspace.
+    pub package: Option<Package>,
+    /// The packages whose dependencies are the project's: the package, or else those a bare
+    /// `cargo build` builds.
+    pub members: Vec<Package>,
+    /// What the members depend on directly, by name: one entry for each way a dependency is asked
+    /// for.
+    pub dependencies: Vec<Dependency>,
+    /// The workspace's lock file, once it has one.
+    pub lock: Option<LockFile>,
+    /// The oldest rustc every member says it builds with, once each of them says.
+    pub msrv: Option<Version>,
+}
+
+impl Project {
+    /// Reads the project in `root` with the toolchain's `cargo`.
+    pub fn load(root: &Path, cargo: &Cargo) -> Result<Self, String> {
+        let invocation = cargo.invocation(metadata::ARGS).in_directory(root);
+        let output =
+            process::run_within(&invocation, TIMEOUT).map_err(|error| error.to_string())?;
+        if !output.success {
+            return Err(failure(&output.stderr));
+        }
+        Self::read(root, &output.stdout)
+    }
+
+    /// The project in `root` as cargo's answer to [`metadata::ARGS`] describes it.
+    pub fn read(root: &Path, output: &str) -> Result<Self, String> {
+        let workspace = metadata::parse(output)?;
+        let lockfile = workspace.root.join("Cargo.lock");
+        let lock = if lockfile.is_file() {
+            Some(LockFile::read(&lockfile)?)
+        } else {
+            None
+        };
+        // The manifest at the workspace's root is a package's when there is one: its dependencies
+        // are the project's. A workspace of its own is asked for what a bare `cargo build` builds.
+        let root_manifest = workspace.root.join("Cargo.toml");
+        let at_root = |member: &metadata::Member| member.package.manifest == root_manifest;
+        let package = workspace.packages.iter().find(|member| at_root(member));
+        let members: Vec<metadata::Member> = match package {
+            Some(_) => workspace
+                .packages
+                .iter()
+                .filter(|member| at_root(member))
+                .cloned()
+                .collect(),
+            None => workspace
+                .packages
+                .iter()
+                .filter(|member| workspace.default_members.contains(&member.id))
+                .cloned()
+                .collect(),
+        };
+        Ok(Self {
+            package: package.map(|member| member.package.clone()),
+            dependencies: merged(&members, lock.as_ref()),
+            msrv: oldest_supported(&members),
+            root: root.to_path_buf(),
+            workspace_root: workspace.root,
+            members: members.into_iter().map(|member| member.package).collect(),
+            lock,
+        })
+    }
+
+    /// Every version of `dependency` the lock file holds for the packages that depend on it,
+    /// oldest first.
+    pub fn locked_versions(&self, dependency: &Dependency) -> Vec<String> {
+        let mut versions: Vec<String> = self
+            .members
+            .iter()
+            .filter(|member| dependency.members.contains(&member.name))
+            .flat_map(|member| {
+                self.lock
+                    .as_ref()
+                    .map(|lock| lock.locked_all(&member.name, &member.version, dependency))
+                    .unwrap_or_default()
+            })
+            .collect();
+        versions.sort_by(|a, b| newer_first(a, b).unwrap_or(Ordering::Equal));
+        versions.dedup();
+        versions
+    }
+
+    /// The tree of the project, with or without what the packages are developed with.
+    pub fn tree(&self, cargo: &Cargo, with_dev: bool) -> Result<Tree, String> {
+        tree::read(cargo, &self.root, with_dev)
+    }
+}
+
+/// What the members depend on, each dependency once per requirement, with the packages that
+/// depend on it and the version the lock file holds for it.
+fn merged(members: &[metadata::Member], lock: Option<&LockFile>) -> Vec<Dependency> {
+    let mut dependencies: Vec<Dependency> = Vec::new();
+    for member in members {
+        for written in &member.dependencies {
+            let row = match dependencies.iter_mut().find(|row| {
+                row.name == written.name
+                    && row.requirement == written.requirement
+                    && row.origin == written.origin
+            }) {
+                Some(row) => row,
+                None => {
+                    dependencies.push(written.clone());
+                    dependencies.last_mut().expect("just pushed")
+                }
+            };
+            row.kinds.extend(written.kinds.iter().copied());
+            row.kinds.sort_unstable();
+            row.kinds.dedup();
+            if !row.members.contains(&member.package.name) {
+                row.members.push(member.package.name.clone());
+            }
+            let locked = lock
+                .and_then(|lock| lock.locked(&member.package.name, &member.package.version, row));
+            // Members asking for the same thing share a version, as a rule; where they do not,
+            // the newest is what an update starts from.
+            if let Some(locked) = locked
+                && row
+                    .locked
+                    .as_ref()
+                    .is_none_or(|held| newer_first(&locked, held) == Some(Ordering::Greater))
+            {
+                row.locked = Some(locked);
+            }
+        }
+    }
+    dependencies.sort_by(|a, b| a.name.cmp(&b.name).then(a.requirement.cmp(&b.requirement)));
+    dependencies
+}
+
+/// The oldest rustc every member says it builds with, once each of them says.
+fn oldest_supported(members: &[metadata::Member]) -> Option<Version> {
+    members
+        .iter()
+        .map(|member| member.package.rust_version.as_deref())
+        .map(|rust_version| rust_version.and_then(crate_updates::rust_version))
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .min()
+}
+
+/// Whether `a` is newer than `b`, as versions go; `None` when either is not a version.
+fn newer_first(a: &str, b: &str) -> Option<Ordering> {
+    Some(
+        Version::parse(a)
+            .ok()?
+            .cmp_precedence(&Version::parse(b).ok()?),
+    )
+}
+
+/// The `cargo` of a toolchain, with the rustc it is to run.
+///
+/// Run by its path, cargo still looks for `rustc` on the `PATH`, which is rustup's proxy: that
+/// goes by the directory again, and asked for a toolchain that is not installed it starts
+/// downloading it. So cargo is told which rustc to run: the one beside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cargo {
+    pub program: PathBuf,
+    /// `None` when the toolchain has no rustc of its own.
+    pub rustc: Option<PathBuf>,
+}
+
+impl Cargo {
+    /// The command that runs this cargo with `args`.
+    pub fn invocation(&self, args: &[&str]) -> Invocation {
+        let mut invocation = Invocation::new(&self.program, args);
+        if let Some(rustc) = &self.rustc {
+            invocation = invocation.with_env("RUSTC", rustc);
+        }
+        invocation
+    }
+}
+
+/// The toolchain a project is built with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolchainUse {
+    /// Its rustup name, e.g. `stable-aarch64-apple-darwin`.
+    pub name: String,
+    /// What it is called without the host it is for: `stable` in `stable-aarch64-apple-darwin`.
+    pub channel: String,
+    /// The rustc it holds, e.g. `1.100.0`.
+    pub rustc: Option<String>,
+    /// The `rust-toolchain` file that chooses it, when one does.
+    pub chosen_by: Option<PathBuf>,
+    /// Whether it is installed; when it is not, cargo is the default toolchain's.
+    pub installed: bool,
+    /// `None` when no installed toolchain has a cargo.
+    pub cargo: Option<Cargo>,
+}
+
+/// The toolchain a project in `root` is built with, by the rules rustup applies: what the nearest
+/// `rust-toolchain` file names, else the override of the directory nearest it, else the default.
+///
+/// rustup itself is not asked: asked about a toolchain that is not installed, it starts
+/// downloading it.
+pub fn toolchain_of(root: &Path, snapshot: &Snapshot) -> ToolchainUse {
+    let toolchains = snapshot.toolchains.as_ref().ok();
+    let by_name = |name: &str| toolchains.and_then(|toolchains| toolchains.get(name));
+    let (mut name, mut chosen_by) = (None, None);
+    let mut toolchain = match pinned_channel(root) {
+        Some((channel, file)) => {
+            // A channel goes without the host in its name, where rustup adds it.
+            let toolchain = snapshot
+                .host_triple
+                .as_deref()
+                .and_then(|host| by_name(&format!("{channel}-{host}")))
+                .or_else(|| by_name(&channel));
+            name = Some(channel);
+            chosen_by = Some(file);
+            toolchain
+        }
+        None => toolchains.and_then(|toolchains| {
+            toolchains
+                .toolchains
+                .iter()
+                .filter_map(|toolchain| {
+                    let nearest = toolchain
+                        .overrides
+                        .iter()
+                        .filter(|dir| root.starts_with(dir))
+                        .map(|dir| dir.as_os_str().len())
+                        .max()?;
+                    Some((nearest, toolchain))
+                })
+                // The override of the directory nearest the project is the one that counts.
+                .max_by_key(|(nearest, _)| *nearest)
+                .map(|(_, toolchain)| toolchain)
+        }),
+    };
+    // Only a toolchain file naming one that is not installed leaves the project without the
+    // toolchain it asks for; then the default one is taken.
+    let not_installed = name.is_some() && toolchain.is_none();
+    toolchain = toolchain.or_else(|| toolchains.and_then(ToolchainSet::primary));
+    let installed = toolchain.is_some() && !not_installed;
+    let name = name.unwrap_or_else(|| {
+        toolchain
+            .map(|toolchain| toolchain.name.clone())
+            .unwrap_or_default()
+    });
+    // A channel goes without the host in its name, where rustup adds it to an installed one.
+    let host = snapshot
+        .host_triple
+        .as_deref()
+        .map(|host| format!("-{host}"));
+    let channel = host
+        .as_deref()
+        .and_then(|host| name.strip_suffix(host))
+        .unwrap_or(&name)
+        .to_string();
+    ToolchainUse {
+        name,
+        channel,
+        rustc: toolchain
+            .and_then(|toolchain| toolchain.compiler.as_ref())
+            .map(|compiler| compiler.version.release.clone()),
+        chosen_by,
+        installed,
+        cargo: toolchain.and_then(cargo_of),
+    }
+}
+
+/// The `cargo` of an installed toolchain, which works without rustup's proxies; `None` when the
+/// toolchain has none.
+fn cargo_of(toolchain: &Toolchain) -> Option<Cargo> {
+    let bin = toolchain.path.join("bin");
+    let program = bin.join(process::executable("cargo"));
+    if !program.is_file() {
+        return None;
+    }
+    let rustc = bin.join(process::executable("rustc"));
+    Some(Cargo {
+        program,
+        rustc: rustc.is_file().then_some(rustc),
+    })
+}
+
+/// The channel the nearest `rust-toolchain` file from `dir` up names, and that file.
+pub fn pinned_channel(dir: &Path) -> Option<(String, PathBuf)> {
+    let mut at = Some(dir);
+    while let Some(dir) = at {
+        for name in ["rust-toolchain.toml", "rust-toolchain"] {
+            let file = dir.join(name);
+            let Ok(content) = std::fs::read_to_string(&file) else {
+                continue;
+            };
+            // A file rustup cannot make out is passed over, as rustup passes over it.
+            let channel = if name == "rust-toolchain.toml" {
+                let Ok(file) = content.parse::<toml::Table>() else {
+                    continue;
+                };
+                let Some(channel) = file
+                    .get("toolchain")
+                    .and_then(|table| table.get("channel"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                Some(channel.to_string())
+            } else {
+                content.lines().next().map(str::trim).map(str::to_string)
+            };
+            if let Some(channel) = channel.filter(|channel| !channel.is_empty()) {
+                return Some((channel, file));
+            }
+        }
+        at = dir.parent();
+    }
+    None
+}
+
+/// What was read of an open project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Info {
+    pub project: Result<Project, String>,
+    pub toolchain: ToolchainUse,
+}
+
+/// Reads the project in `root`, as the installation in `snapshot` builds it.
+pub fn describe(root: &Path, snapshot: &Snapshot) -> Info {
+    let toolchain = toolchain_of(root, snapshot);
+    let project = match &toolchain.cargo {
+        Some(cargo) => Project::load(root, cargo),
+        None => Err("没有找到 cargo：已安装的工具链都不带 cargo，无法读取项目".into()),
+    };
+    Info { project, toolchain }
+}
+
+/// The Cargo configuration a project is built with: the installation's own, under whatever
+/// `.cargo/config.toml` lies between the project and the root of the file system.
+pub fn configuration(root: &Path, global: Option<&toml::Table>) -> Option<toml::Table> {
+    let mut config = global.cloned();
+    let mut dirs: Vec<&Path> = root.ancestors().collect();
+    dirs.reverse();
+    for dir in dirs {
+        let Ok(content) = std::fs::read_to_string(dir.join(".cargo").join("config.toml")) else {
+            continue;
+        };
+        let Ok(table) = content.parse::<toml::Table>() else {
+            continue;
+        };
+        overlay(config.get_or_insert_with(toml::Table::new), &table);
+    }
+    config
+}
+
+/// Puts what `top` says over `base`: what it names takes the place of what was there, unless both
+/// are tables, which are laid over each other in turn.
+fn overlay(base: &mut toml::Table, top: &toml::Table) {
+    for (key, value) in top {
+        match (base.get_mut(key), value) {
+            (Some(Value::Table(under)), Value::Table(over)) => overlay(under, over),
+            _ => {
+                base.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+/// Why cargo refused, in one line.
+pub fn failure(stderr: &str) -> String {
+    // `--locked` is rsup's choice, and not one to explain away.
+    if stderr.contains("because --locked was passed") {
+        return "Cargo.lock 还没有生成，或者和 Cargo.toml 对不上（比如刚改过依赖）。构建一次项目，或在“依赖”里点“全部更新”，cargo 会重新生成它".into();
+    }
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("help:"))
+        .collect();
+    // Cargo sums up last: `failed to load manifest …` comes after, or over, what went wrong.
+    let errors: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.starts_with("error"))
+        .map(|(at, _)| at)
+        .collect();
+    let Some(&summary) = errors.last() else {
+        return lines
+            .last()
+            .map_or_else(|| "命令没有成功结束".to_string(), |line| line.to_string());
+    };
+    // What went wrong is the diagnostic cargo printed before its summary, or else the cause at
+    // the bottom of the chain it lists under it.
+    let cause = match errors.first() {
+        Some(&first) if first != summary => {
+            lines[first].strip_prefix("error: ").unwrap_or(lines[first])
+        }
+        _ => lines
+            .iter()
+            .rposition(|line| *line == "Caused by:")
+            .and_then(|at| lines.get(at + 1))
+            .copied()
+            .unwrap_or(lines[summary]),
+    };
+    if cause == lines[summary] {
+        lines[summary].to_string()
+    } else {
+        format!("{}：{cause}", lines[summary])
+    }
+}
+
+/// The directory of the project to open as rsup starts: the one named on the command line, else
+/// the one rsup was started in; `None` when neither is in a Cargo project.
+pub fn at_start() -> Option<PathBuf> {
+    let start = std::env::args_os()
+        .nth(1)
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())?;
+    find(&start)
+}
+
+/// The nearest directory from `start` up, itself among them, that holds a `Cargo.toml`.
+pub fn find(start: &Path) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .find(|dir| dir.join("Cargo.toml").is_file())
+        .map(Path::to_path_buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{
+        Snapshot, config_toml,
+        env::{self as rust, Compiler, RustPaths},
+    };
+    use std::fs;
+
+    /// A directory of one's own for a test, among the temporary ones.
+    fn scratch(tag: &str) -> PathBuf {
+        static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rsup-project-{tag}-{}-{}",
+            std::process::id(),
+            MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("to make the directory of the test");
+        dir
+    }
+
+    #[test]
+    fn a_project_is_found_from_where_rsup_is_pointed_upwards() {
+        let home = scratch("find");
+        let project = home.join("tools").join("rg");
+        fs::create_dir_all(&project).unwrap();
+        assert_eq!(find(&project), None);
+
+        fs::write(project.join("Cargo.toml"), "").unwrap();
+        assert_eq!(find(&project), Some(project.clone()));
+        let within = project.join("src");
+        fs::create_dir_all(&within).unwrap();
+        assert_eq!(find(&within), Some(project.clone()));
+        assert_eq!(find(&home), None);
+
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn the_toolchain_file_that_counts_is_the_nearest_one_that_names_a_channel() {
+        let home = scratch("pin");
+        let project = home.join("ws").join("crates").join("app");
+        fs::create_dir_all(&project).unwrap();
+        assert_eq!(pinned_channel(&project), None);
+
+        fs::write(
+            home.join("ws").join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.85.0\"\ncomponents = [\"rustfmt\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            pinned_channel(&project),
+            Some(("1.85.0".into(), home.join("ws").join("rust-toolchain.toml")))
+        );
+
+        // The old single-line file counts the same, and the nearest file wins.
+        fs::write(project.join("rust-toolchain"), "nightly\n").unwrap();
+        assert_eq!(
+            pinned_channel(&project),
+            Some(("nightly".into(), project.join("rust-toolchain")))
+        );
+
+        // One that names no channel, or that is not TOML, is passed over.
+        fs::remove_file(project.join("rust-toolchain")).unwrap();
+        for content in [
+            "[toolchain]\ncomponents = [\"rustfmt\"]\n",
+            "[toolchain]\npath = \"/toolchains/mine\"\n",
+            "[toolchain\n",
+            "",
+        ] {
+            fs::write(project.join("rust-toolchain.toml"), content).unwrap();
+            assert_eq!(
+                pinned_channel(&project).map(|(channel, _)| channel),
+                Some("1.85.0".into()),
+                "{content:?}"
+            );
+        }
+
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    fn toolchain(name: &str, rustc: &str, is_default: bool, overrides: &[PathBuf]) -> Toolchain {
+        Toolchain {
+            name: name.into(),
+            path: PathBuf::from(format!("/toolchains/{name}")),
+            compiler: Some(Compiler {
+                version: rust::Version {
+                    release: rustc.into(),
+                    short_hash: None,
+                    commit_date: None,
+                },
+                host: "aarch64-apple-darwin".into(),
+            }),
+            is_default,
+            overrides: overrides.to_vec(),
+        }
+    }
+
+    fn snapshot(toolchains: Vec<Toolchain>) -> Snapshot {
+        Snapshot {
+            paths: RustPaths::resolve(None, None, None),
+            rustup_program: PathBuf::new(),
+            rustup: None,
+            host_triple: Some("aarch64-apple-darwin".into()),
+            toolchains: Ok(ToolchainSet { toolchains }),
+            crates: Ok(Vec::new()),
+            config: Ok(None),
+            credentials: Ok(None),
+        }
+    }
+
+    /// Where `toolchain` keeps its cargo, once a file is put there; with a rustc beside it
+    /// when `rustc` says so.
+    fn with_cargo(toolchain: &Toolchain, home: &Path, rustc: bool) -> Toolchain {
+        let mut toolchain = toolchain.clone();
+        toolchain.path = home.join(&toolchain.name);
+        let bin = toolchain.path.join("bin");
+        fs::create_dir_all(&bin).expect("to make the directory of the fake toolchain");
+        fs::write(bin.join("cargo"), "").expect("to write the fake cargo");
+        if rustc {
+            fs::write(bin.join("rustc"), "").expect("to write the fake rustc");
+        }
+        toolchain
+    }
+
+    /// The toolchains of the installation the tests look at: stable with a cargo and a rustc,
+    /// nightly without either.
+    fn installed(home: &Path) -> Vec<Toolchain> {
+        vec![
+            with_cargo(
+                &toolchain("stable-aarch64-apple-darwin", "1.100.0", true, &[]),
+                home,
+                true,
+            ),
+            toolchain("nightly-aarch64-apple-darwin", "1.93.0-nightly", false, &[]),
+        ]
+    }
+
+    /// What is made of a project in `dir` of `toolchains`.
+    fn use_of(dir: &Path, toolchains: Vec<Toolchain>) -> ToolchainUse {
+        toolchain_of(dir, &snapshot(toolchains))
+    }
+
+    #[test]
+    fn the_toolchain_of_a_project_is_the_one_its_file_names_when_it_is_installed() {
+        let home = scratch("toolchain");
+        let project = home.join("ws");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(
+            project.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"nightly\"\n",
+        )
+        .unwrap();
+
+        let used = use_of(&project, installed(&home));
+        assert_eq!(used.name, "nightly");
+        assert_eq!(used.channel, "nightly");
+        assert!(used.installed);
+        assert_eq!(used.rustc.as_deref(), Some("1.93.0-nightly"));
+        assert_eq!(used.chosen_by, Some(project.join("rust-toolchain.toml")));
+        assert_eq!(used.cargo, None, "nightly has no cargo");
+
+        // One that is not installed is not run: cargo is the default toolchain's.
+        fs::write(
+            project.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.85.0\"\n",
+        )
+        .unwrap();
+        let used = use_of(&project, installed(&home));
+        assert_eq!(used.name, "1.85.0");
+        assert_eq!(used.channel, "1.85.0");
+        assert!(!used.installed);
+        assert_eq!(used.rustc.as_deref(), Some("1.100.0"));
+        let stable = home.join("stable-aarch64-apple-darwin").join("bin");
+        let cargo = used.cargo.expect("stable has a cargo");
+        assert_eq!(cargo.program, stable.join("cargo"));
+        // That cargo is told to run the rustc beside it, not whichever one the `PATH` leads to
+        // for this directory: that one is rustup's proxy, which would set about installing 1.85.0.
+        assert_eq!(cargo.rustc, Some(stable.join("rustc")));
+        assert_eq!(
+            cargo.invocation(&["tree"]).env,
+            [("RUSTC".to_string(), stable.join("rustc").into_os_string())]
+        );
+
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn without_a_toolchain_file_a_directory_override_or_the_default_decides() {
+        let home = scratch("override");
+        let project = home.join("ws").join("crates").join("app");
+        fs::create_dir_all(&project).unwrap();
+        let mut toolchains = installed(&home);
+        // The default one is installed, as much as one a file names.
+        let used = use_of(&project, toolchains.clone());
+        assert_eq!(used.name, "stable-aarch64-apple-darwin");
+        assert!(used.installed);
+        assert_eq!(used.channel, "stable");
+
+        // The override of the directory nearest the project is the one that counts.
+        let nightly_with_cargo = with_cargo(&toolchains[1], &home, false);
+        toolchains[1] = nightly_with_cargo;
+        toolchains[1].overrides = vec![home.join("ws")];
+        let used = use_of(&project, toolchains.clone());
+        assert_eq!(used.name, "nightly-aarch64-apple-darwin");
+        assert_eq!(used.channel, "nightly");
+        assert!(use_of(&project, toolchains.clone()).installed);
+        assert_eq!(use_of(&project, toolchains.clone()).chosen_by, None);
+        // … but a toolchain file still comes first.
+        fs::write(project.join("rust-toolchain"), "stable\n").unwrap();
+        assert_eq!(use_of(&project, toolchains.clone()).name, "stable");
+        fs::remove_file(project.join("rust-toolchain")).unwrap();
+
+        // A directory the override does not cover is built with the default.
+        let elsewhere = home.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        assert_eq!(
+            use_of(&elsewhere, toolchains.clone()).name,
+            "stable-aarch64-apple-darwin"
+        );
+
+        // Without rustup there is nothing to run cargo with.
+        let none = use_of(&project, Vec::new());
+        assert_eq!(none.name, "");
+        assert_eq!(none.channel, "");
+        assert!(!none.installed);
+        assert_eq!(none.cargo, None);
+
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn the_configuration_of_a_project_is_the_installation_s_under_its_own() {
+        let home = scratch("config");
+        let project = home.join("ws").join("crates").join("app");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(home.join("ws").join(".cargo")).unwrap();
+        let global: toml::Table =
+            "[source.crates-io]\nreplace-with = 'aliyun'\n[net]\ngit-fetch-with-cli = true\n"
+                .parse()
+                .unwrap();
+
+        // Nothing of the project's own leaves the installation's as it is.
+        assert_eq!(configuration(&project, Some(&global)), Some(global.clone()));
+        assert_eq!(configuration(&project, None), None);
+
+        fs::write(
+            home.join("ws").join(".cargo").join("config.toml"),
+            "[source.crates-io]\nreplace-with = 'tuna'\n[source.tuna]\nregistry = \"sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/\"\n",
+        )
+        .unwrap();
+        let config = configuration(&project, Some(&global)).unwrap();
+        assert_eq!(
+            config_toml::crates_io_index(&config).as_deref(),
+            Some("https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/")
+        );
+        // What the project says nothing about stays as the installation has it.
+        assert_eq!(
+            config
+                .get("net")
+                .and_then(Value::as_table)
+                .map(|net| net.len()),
+            Some(1)
+        );
+        // Without the installation's, the project's own stands alone.
+        let own = configuration(&project, None).unwrap();
+        assert_eq!(
+            config_toml::crates_io_index(&own).as_deref(),
+            Some("https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/")
+        );
+        assert!(own.get("net").is_none());
+
+        // A file that is not TOML is passed over.
+        fs::write(
+            home.join("ws").join(".cargo").join("config.toml"),
+            "[oops\n",
+        )
+        .unwrap();
+        assert_eq!(configuration(&project, Some(&global)), Some(global));
+
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn why_cargo_refused_is_said_in_one_line_down_to_the_cause() {
+        // What cargo says of a project without a lock file, and of one whose manifest moved past
+        // it, is its way of saying rsup kept it from writing one.
+        let explained = "Cargo.lock 还没有生成，或者和 Cargo.toml 对不上（比如刚改过依赖）。构建一次项目，或在“依赖”里点“全部更新”，cargo 会重新生成它";
+        assert_eq!(
+            failure(
+                "    Updating `ustc` index\nerror: cannot create the lock file /private/tmp/w/Cargo.lock because --locked was passed to prevent this\nhelp: to generate the lock file without accessing the network, remove the --locked flag and use --offline instead.\n"
+            ),
+            explained
+        );
+        assert_eq!(
+            failure(
+                "error: cannot update the lock file /w/Cargo.lock because --locked was passed to prevent this\n"
+            ),
+            explained
+        );
+
+        let refused = "\
+error: failed to load manifest for workspace member `/work/ws/crates/app`
+
+Caused by:
+    failed to parse manifest at `/work/ws/crates/app/Cargo.toml`
+
+Caused by:
+    rust-version 1.80 is incompatible with the version (1.85.0) required by the specified edition (2024)
+";
+        assert_eq!(
+            failure(refused),
+            "error: failed to load manifest for workspace member `/work/ws/crates/app`：rust-version 1.80 is incompatible with the version (1.85.0) required by the specified edition (2024)"
+        );
+        assert_eq!(
+            failure("error: no such subcommand: `tree`\n"),
+            "error: no such subcommand: `tree`"
+        );
+        // A manifest cargo cannot parse is reported as what came of it, over the diagnostic.
+        assert_eq!(
+            failure(
+                "error: unclosed table, expected `]`\n --> crates/app/Cargo.toml:1:9\n  |\n1 | [package\n  |         ^\nerror: failed to load manifest for workspace member `/w/crates/app`\nreferenced via `crates/*` by workspace at `/w/Cargo.toml`\n"
+            ),
+            "error: failed to load manifest for workspace member `/w/crates/app`：unclosed table, expected `]`"
+        );
+        // With nothing to go on, the last line is what there is.
+        assert_eq!(failure("something went wrong"), "something went wrong");
+        assert_eq!(failure(""), "命令没有成功结束");
+        assert_eq!(failure("help: use `cargo --list`"), "命令没有成功结束");
+    }
+
+    /// A workspace in `home`: a root package `app` and a member `lib` over a lock file, as cargo
+    /// would describe it and as its lock file would read.
+    fn workspace_at(home: &Path, metadata: &str, lock: &str) -> Project {
+        let ws = home.join("ws");
+        fs::create_dir_all(ws.join("crates").join("lib")).unwrap();
+        fs::write(ws.join("Cargo.lock"), lock).unwrap();
+        Project::read(&ws, &metadata.replace("$WS", &ws.display().to_string()))
+            .expect("to read the project")
+    }
+
+    const LOCK: &str = r#"
+version = 4
+[[package]]
+name = "app"
+version = "0.3.1"
+dependencies = ["anyhow", "serde 1.0.219", "pathdep"]
+[[package]]
+name = "lib"
+version = "0.3.1"
+dependencies = ["serde 1.0.219", "clap 4.5.0"]
+[[package]]
+name = "anyhow"
+version = "1.0.100"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+[[package]]
+name = "serde"
+version = "1.0.219"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+[[package]]
+name = "clap"
+version = "4.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+[[package]]
+name = "pathdep"
+version = "0.1.0"
+"#;
+
+    fn describe_app() -> String {
+        r#"{
+          "workspace_root": "$WS",
+          "workspace_default_members": ["path+file://$WS/Cargo.toml#0.3.1", "path+file://$WS/crates/lib/Cargo.toml#0.3.1"],
+          "packages": [
+            {"id": "path+file://$WS/Cargo.toml#0.3.1", "name": "app", "version": "0.3.1", "edition": "2024",
+             "rust_version": "1.85", "license": "MIT", "manifest_path": "$WS/Cargo.toml", "dependencies": [
+               {"name": "anyhow", "source": "registry+https://github.com/rust-lang/crates.io-index", "req": "^1"},
+               {"name": "serde", "source": "registry+https://github.com/rust-lang/crates.io-index", "req": "^1.0"},
+               {"name": "pathdep", "source": null, "req": "*", "path": "$WS/local/pathdep"},
+               {"name": "clap", "source": "registry+https://github.com/rust-lang/crates.io-index", "req": "^4.5", "kind": "dev"}
+             ]},
+            {"id": "path+file://$WS/crates/lib/Cargo.toml#0.3.1", "name": "lib", "version": "0.3.1", "edition": "2021",
+             "manifest_path": "$WS/crates/lib/Cargo.toml", "dependencies": [
+               {"name": "serde", "source": "registry+https://github.com/rust-lang/crates.io-index", "req": "^1.0"},
+               {"name": "clap", "source": "registry+https://github.com/rust-lang/crates.io-index", "req": "^4.5", "kind": "dev"}
+             ]}
+          ],
+          "resolve": null
+        }"#
+        .to_string()
+    }
+
+    fn dependency<'a>(project: &'a Project, name: &str) -> &'a Dependency {
+        project
+            .dependencies
+            .iter()
+            .find(|dependency| dependency.name == name)
+            .unwrap_or_else(|| panic!("{name} is a dependency"))
+    }
+
+    #[test]
+    fn a_project_with_a_root_package_is_that_package_and_what_it_depends_on() {
+        let home = scratch("root-package");
+        let project = workspace_at(&home, &describe_app(), LOCK);
+
+        assert_eq!(project.workspace_root, home.join("ws"));
+        assert_eq!(
+            project
+                .package
+                .as_ref()
+                .map(|package| package.name.as_str()),
+            Some("app")
+        );
+        let members: Vec<&str> = project
+            .members
+            .iter()
+            .map(|member| member.name.as_str())
+            .collect();
+        assert_eq!(members, ["app"]);
+        // Only what the root package depends on is the project's.
+        let names: Vec<&str> = project
+            .dependencies
+            .iter()
+            .map(|dependency| dependency.name.as_str())
+            .collect();
+        assert_eq!(names, ["anyhow", "clap", "pathdep", "serde"]);
+        let serde = dependency(&project, "serde");
+        assert_eq!(serde.requirement, "^1.0");
+        assert_eq!(serde.kinds, [Kind::Normal]);
+        assert_eq!(serde.members, ["app"]);
+        assert_eq!(serde.locked.as_deref(), Some("1.0.219"));
+        assert_eq!(dependency(&project, "clap").kinds, [Kind::Dev]);
+        assert_eq!(dependency(&project, "pathdep").origin, Origin::Path);
+        assert_eq!(
+            dependency(&project, "pathdep").locked.as_deref(),
+            Some("0.1.0")
+        );
+        assert_eq!(project.msrv, Some(Version::parse("1.85.0").unwrap()));
+        assert_eq!(
+            project.lock.as_ref().map(|lock| lock.path.as_path()),
+            Some(home.join("ws").join("Cargo.lock").as_path())
+        );
+
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_workspace_of_its_own_is_what_a_build_of_it_builds_and_its_dependencies_are_joined() {
+        let home = scratch("virtual");
+        // The manifest at the root is no package's: both members are the project.
+        let project = workspace_at(
+            &home,
+            r#"{
+              "workspace_root": "$WS",
+              "workspace_default_members": ["lib", "side"],
+              "packages": [
+                {"id": "lib", "name": "lib", "version": "0.3.1", "edition": "2021",
+                 "rust_version": "1.80", "manifest_path": "$WS/crates/lib/Cargo.toml", "dependencies": [
+                   {"name": "serde", "source": "registry+https://github.com/rust-lang/crates.io-index", "req": "^1.0"},
+                   {"name": "cc", "source": "registry+https://github.com/rust-lang/crates.io-index", "req": "^1", "kind": "build"},
+                   {"name": "clap", "source": "registry+https://github.com/rust-lang/crates.io-index", "req": "^4.5", "kind": "dev"}
+                 ]},
+                {"id": "side", "name": "side", "version": "0.3.1", "edition": "2021",
+                 "rust_version": "1.85", "manifest_path": "$WS/crates/side/Cargo.toml", "dependencies": [
+                   {"name": "serde", "source": "registry+https://github.com/rust-lang/crates.io-index", "req": "^1.0"},
+                   {"name": "serde", "source": "registry+https://github.com/rust-lang/crates.io-index", "req": "^1.0.200"},
+                   {"name": "clap", "source": "registry+https://github.com/rust-lang/crates.io-index", "req": "^4.5"}
+                 ]},
+                {"id": "other", "name": "other", "version": "0.1.0", "edition": "2021",
+                 "manifest_path": "$WS/crates/other/Cargo.toml", "dependencies": []}
+              ],
+              "resolve": null
+            }"#,
+            LOCK,
+        );
+
+        assert!(project.package.is_none());
+        let members: Vec<&str> = project
+            .members
+            .iter()
+            .map(|member| member.name.as_str())
+            .collect();
+        assert_eq!(members, ["lib", "side"]);
+        // Both say what rustc they build with, and the older one is what counts.
+        assert_eq!(project.msrv, Some(Version::parse("1.80.0").unwrap()));
+
+        // One dependency asked for the same way is one row, whoever depends on it and however used.
+        let serde = dependency(&project, "serde");
+        assert_eq!(
+            (serde.requirement.as_str(), serde.members.clone()),
+            ("^1.0", vec!["lib".to_string(), "side".to_string()])
+        );
+        assert_eq!(serde.locked.as_deref(), Some("1.0.219"));
+        // … and one asked for another way is another row, without a version of its own.
+        let other = project
+            .dependencies
+            .iter()
+            .filter(|dependency| dependency.name == "serde")
+            .nth(1)
+            .expect("serde under another requirement");
+        assert_eq!(other.requirement, "^1.0.200");
+        assert_eq!(other.members, ["side"]);
+        assert_eq!(other.locked, None);
+        let clap = dependency(&project, "clap");
+        assert_eq!(clap.kinds, [Kind::Normal, Kind::Dev]);
+        assert_eq!(clap.members, ["lib", "side"]);
+        assert_eq!(clap.locked.as_deref(), Some("4.5.0"));
+        assert_eq!(dependency(&project, "cc").kinds, [Kind::Build]);
+        // Nothing is known of a dependency the lock file does not hold.
+        assert_eq!(dependency(&project, "cc").locked, None);
+
+        // What the members resolved a dependency to, at every version it is at.
+        assert_eq!(project.locked_versions(serde), ["1.0.219"]);
+        assert_eq!(project.locked_versions(other), Vec::<String>::new());
+
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_project_without_a_lock_file_has_dependencies_without_versions() {
+        let home = scratch("no-lock");
+        let ws = home.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let project = Project::read(
+            &ws,
+            &describe_app().replace("$WS", &ws.display().to_string()),
+        )
+        .expect("to read the project");
+
+        assert!(project.lock.is_none());
+        assert_eq!(dependency(&project, "serde").locked, None);
+        assert!(
+            project
+                .locked_versions(dependency(&project, "serde"))
+                .is_empty()
+        );
+        assert_eq!(project.msrv, Some(Version::parse("1.85.0").unwrap()));
+
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    /// Runs the cargo that runs the tests, over nothing but a workspace of its own.
+    #[test]
+    fn cargo_is_asked_for_a_project_as_it_reads_it() {
+        let home = scratch("cargo");
+        let ws = home.join("ws");
+        for dir in ["crates/app/src", "crates/lib/src"] {
+            fs::create_dir_all(ws.join(dir)).unwrap();
+        }
+        for member in ["app", "lib"] {
+            fs::write(
+                ws.join("crates").join(member).join("src").join("lib.rs"),
+                "",
+            )
+            .unwrap();
+        }
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.dependencies]\nserde = \"1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("crates").join("app").join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.3.1\"\nedition = \"2021\"\n\n[dependencies]\nserde = { workspace = true }\nanyhow = \"1\"\n",
+        )
+        .unwrap();
+        fs::write(ws.join("crates").join("lib").join("Cargo.toml"), "[package]\nname = \"lib\"\nversion = \"0.3.1\"\nedition = \"2021\"\n\n[dependencies]\nserde = { workspace = true }\n").unwrap();
+        fs::create_dir_all(home.join("cargo-home")).unwrap();
+
+        // The configuration of the user running the tests is left out of it.
+        let output = std::process::Command::new(env!("CARGO"))
+            .args(metadata::ARGS)
+            .current_dir(&ws)
+            .env("CARGO_HOME", home.join("cargo-home"))
+            .output()
+            .expect("to run cargo");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let project = Project::read(&ws, &String::from_utf8(output.stdout).unwrap()).unwrap();
+
+        assert!(project.package.is_none());
+        let names: Vec<&str> = project
+            .dependencies
+            .iter()
+            .map(|dependency| dependency.name.as_str())
+            .collect();
+        assert_eq!(names, ["anyhow", "serde"]);
+        // What is inherited from the workspace is asked for as the workspace asks for it.
+        let serde = dependency(&project, "serde");
+        assert_eq!(serde.requirement, "^1.0");
+        assert_eq!(serde.members, ["app", "lib"]);
+        assert!(project.lock.is_none());
+        assert!(
+            !ws.join("Cargo.lock").exists(),
+            "reading writes no lock file"
+        );
+
+        // A manifest cargo cannot make out is refused with cargo's own reason.
+        fs::write(
+            ws.join("crates").join("app").join("Cargo.toml"),
+            "[package\n",
+        )
+        .unwrap();
+        let output = std::process::Command::new(env!("CARGO"))
+            .args(metadata::ARGS)
+            .current_dir(&ws)
+            .env("CARGO_HOME", home.join("cargo-home"))
+            .output()
+            .expect("to run cargo");
+        assert!(!output.status.success());
+        let why = failure(&String::from_utf8_lossy(&output.stderr));
+        assert_eq!(
+            why,
+            format!(
+                "error: failed to load manifest for workspace member `{}`：unclosed table, expected `]`",
+                // What cargo names is the path as it is, symlinks and all resolved.
+                ws.join("crates")
+                    .join("app")
+                    .canonicalize()
+                    .unwrap()
+                    .display()
+            )
+        );
+
+        fs::remove_dir_all(home).unwrap();
+    }
+}

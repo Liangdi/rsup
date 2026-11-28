@@ -96,7 +96,7 @@ pub fn note(
 
 /// A page with nothing to show yet: an icon, a title and an explanation, with room for actions.
 pub fn empty_state(
-    icon: IconName,
+    icon: impl Into<Icon>,
     title: &'static str,
     description: impl Into<SharedString>,
 ) -> Empty {

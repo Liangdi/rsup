@@ -111,10 +111,46 @@ pub fn check(
         }
     }
     found.checked = asked.len();
-    if asked.is_empty() {
-        return Ok(found);
+    let answers = ask_indexes(
+        &asked
+            .iter()
+            .map(|(_, index)| index.clone())
+            .collect::<Vec<_>>(),
+        config,
+    )?;
+    for ((krate, _), answer) in asked.iter().zip(answers) {
+        let answer = answer.and_then(|releases| {
+            let installed = krate
+                .version
+                .parse()
+                .map_err(|_| format!("已安装的版本号 {} 不是合法的语义化版本", krate.version))?;
+            Ok(latest(&releases, &installed).map(ToString::to_string))
+        });
+        match answer {
+            Ok(Some(latest)) => found.updates.push(CrateUpdate {
+                name: krate.name.clone(),
+                installed: krate.version.clone(),
+                latest,
+            }),
+            Ok(None) => {}
+            Err(reason) => found.failed.push((krate.name.clone(), reason)),
+        }
     }
+    Ok(found)
+}
 
+/// Asks every index for all it lists, at most [`AT_ONCE`] at a time, and answers in the order
+/// asked.
+///
+/// Talks to the registries' sparse indexes over HTTP, through the proxy cargo would use. Fails only
+/// when no request can be made at all; an index that cannot be asked is reported in its place.
+pub fn ask_indexes(
+    indexes: &[Url],
+    config: Option<&toml::Table>,
+) -> Result<Vec<Result<Vec<Release>, String>>, String> {
+    if indexes.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut builder = Client::builder()
         .timeout(TIMEOUT)
         .user_agent(concat!("rsup/", env!("CARGO_PKG_VERSION")));
@@ -131,19 +167,7 @@ pub fn check(
         .enable_all()
         .build()
         .map_err(|error| format!("无法发起网络请求：{error}"))?;
-    let answers = runtime.block_on(ask(&client, &asked));
-    for ((krate, _), answer) in asked.iter().zip(answers) {
-        match answer {
-            Ok(Some(latest)) => found.updates.push(CrateUpdate {
-                name: krate.name.clone(),
-                installed: krate.version.clone(),
-                latest,
-            }),
-            Ok(None) => {}
-            Err(reason) => found.failed.push((krate.name.clone(), reason)),
-        }
-    }
-    Ok(found)
+    Ok(runtime.block_on(releases(&client, indexes)))
 }
 
 /// The command that brings `krate` up to `version`.
@@ -200,7 +224,28 @@ pub fn update(
         program: cargo.to_path_buf(),
         args,
         directory: Some(cargo_home.to_path_buf()),
+        env: Vec::new(),
     })
+}
+
+/// The file in the index that stands in for crates.io which lists the versions of `name`.
+pub fn crates_io_index_file(name: &str, config: Option<&toml::Table>) -> Result<Url, String> {
+    let index = config
+        .and_then(config_toml::crates_io_index)
+        .unwrap_or_else(|| CRATES_IO_INDEX.to_string());
+    index_file(name, &index)
+}
+
+/// The file in the sparse registry whose address is `index` which lists the versions of `name`.
+pub fn registry_index_file(name: &str, index: &str) -> Result<Url, String> {
+    index_file(name, index)
+}
+
+fn index_file(name: &str, index: &str) -> Result<Url, String> {
+    let Some(path) = index_path(name) else {
+        return Err(format!("包名 {name} 无法在 registry 里查找"));
+    };
+    crate_url(index, &path)
 }
 
 /// The proxy to go through, as cargo picks one: `CARGO_HTTP_PROXY`, otherwise `[http] proxy` in
@@ -246,6 +291,8 @@ fn crate_url(index: &str, path: &str) -> Result<Url, String> {
 pub struct Release {
     pub version: Version,
     pub yanked: bool,
+    /// The oldest rustc the release says it builds with, when it says.
+    pub rust_version: Option<Version>,
 }
 
 /// Reads an index file: one JSON object per version, in no particular order.
@@ -260,9 +307,26 @@ pub fn parse_index(index: &str) -> Vec<Release> {
                     .get("yanked")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                rust_version: entry
+                    .get("rust_version")
+                    .and_then(Value::as_str)
+                    .and_then(rust_version),
             })
         })
         .collect()
+}
+
+/// The rustc a release or a package says it needs, `1.56` as an index or a manifest writes it
+/// being `1.56.0`.
+pub fn rust_version(needs: &str) -> Option<Version> {
+    let mut parts: Vec<&str> = needs.trim().split('.').collect();
+    match parts.as_slice() {
+        [_] | [_, _] => {
+            parts.resize(3, "0");
+            Version::parse(&parts.join(".")).ok()
+        }
+        _ => Version::parse(needs.trim()).ok(),
+    }
 }
 
 /// The version to update an installation of `installed` to: the newest release that is newer
@@ -291,25 +355,21 @@ fn replaces(version: &Version, installed: &Version) -> bool {
 }
 
 /// Asks every index, at most [`AT_ONCE`] at a time, and answers in the order asked.
-async fn ask(
-    client: &Client,
-    crates: &[(&InstalledCrate, Url)],
-) -> Vec<Result<Option<String>, String>> {
+async fn releases(client: &Client, indexes: &[Url]) -> Vec<Result<Vec<Release>, String>> {
     let at_once = Arc::new(Semaphore::new(AT_ONCE));
     let mut tasks = JoinSet::new();
-    for (position, (krate, index)) in crates.iter().enumerate() {
+    for (position, index) in indexes.iter().enumerate() {
         // Waiting for a permit is what holds the queue back; the permit leaves with the request.
         let permit = at_once.clone().acquire_owned().await;
         let (client, index) = (client.clone(), index.clone());
-        let installed = krate.version.clone();
         tasks.spawn(async move {
             let _permit = permit;
-            (position, newest(&client, index, &installed).await)
+            (position, listed(&client, index).await)
         });
     }
 
-    let mut answers: Vec<Option<Result<Option<String>, String>>> =
-        (0..crates.len()).map(|_| None).collect();
+    let mut answers: Vec<Option<Result<Vec<Release>, String>>> =
+        (0..indexes.len()).map(|_| None).collect();
     while let Some(answer) = tasks.join_next().await {
         if let Ok((position, answer)) = answer {
             answers[position] = Some(answer);
@@ -321,8 +381,8 @@ async fn ask(
         .collect()
 }
 
-/// The newest version of the crate at `index`, unless `installed` already is it.
-async fn newest(client: &Client, index: Url, installed: &str) -> Result<Option<String>, String> {
+/// Every version the crate's file at `index` lists.
+async fn listed(client: &Client, index: Url) -> Result<Vec<Release>, String> {
     // Cargo asks for the one-object-per-line form of the index; a registry may answer in a
     // denser one to a client that does not.
     let response = client
@@ -340,9 +400,7 @@ async fn newest(client: &Client, index: Url, installed: &str) -> Result<Option<S
             _ => format!("registry 回复 {status}"),
         });
     }
-    let installed = Version::parse(installed)
-        .map_err(|_| format!("已安装的版本号 {installed} 不是合法的语义化版本"))?;
-    Ok(latest(&parse_index(&index), &installed).map(ToString::to_string))
+    Ok(parse_index(&index))
 }
 
 /// Why a request to a registry came to nothing, leaving out the address it went to: the crate
@@ -365,6 +423,7 @@ mod tests {
             .map(|version| Release {
                 version: Version::parse(version.trim_end_matches('*')).unwrap(),
                 yanked: version.ends_with('*'),
+                rust_version: None,
             })
             .collect()
     }
@@ -373,6 +432,7 @@ mod tests {
         Release {
             version: Version::parse(version).unwrap(),
             yanked,
+            rust_version: None,
         }
     }
 
@@ -410,8 +470,8 @@ mod tests {
     #[test]
     fn an_index_file_yields_its_releases_and_skips_what_it_cannot_read() {
         let index = "\
-{\"name\":\"tool\",\"vers\":\"1.1.0\",\"deps\":[],\"cksum\":\"…\",\"features\":{},\"yanked\":false,\"links\":null,\"v\":1,\"features2\":{}}\n\
-{\"name\":\"tool\",\"vers\":\"1.0.0\",\"deps\":[],\"cksum\":\"…\",\"features\":{},\"yanked\":true,\"links\":null,\"v\":1}\n\
+{\"name\":\"tool\",\"vers\":\"1.1.0\",\"deps\":[],\"cksum\":\"…\",\"features\":{},\"yanked\":false,\"rust_version\":\"1.56\",\"links\":null,\"v\":1,\"features2\":{}}\n\
+{\"name\":\"tool\",\"vers\":\"1.0.0\",\"deps\":[],\"cksum\":\"…\",\"features\":{},\"yanked\":true,\"rust_version\":\"soon\",\"links\":null,\"v\":1}\n\
 {\"name\":\"tool\",\"vers\":\"2.0.0-beta.1\",\"deps\":[],\"cksum\":\"…\",\"features\":{},\"yanked\":false,\"links\":null}\n\
 {\"name\":\"tool\",\"vers\":\"not a version\",\"yanked\":false}\n\
 not json\n\
@@ -420,7 +480,10 @@ not json\n\
         assert_eq!(
             parse_index(index),
             vec![
-                release("1.1.0", false),
+                Release {
+                    rust_version: Some(version("1.56.0")),
+                    ..release("1.1.0", false)
+                },
                 release("1.0.0", true),
                 release("2.0.0-beta.1", false),
             ]
@@ -431,6 +494,15 @@ not json\n\
             parse_index(r#"{"v":2,"vers":[["1.0.0"]]}"#),
             Vec::<Release>::new()
         );
+    }
+
+    #[test]
+    fn the_rustc_a_release_needs_is_two_numbers_long_where_a_version_has_three() {
+        assert_eq!(rust_version("1.56"), Some(version("1.56.0")));
+        assert_eq!(rust_version("1"), Some(version("1.0.0")));
+        assert_eq!(rust_version(" 1.85.1 "), Some(version("1.85.1")));
+        assert_eq!(rust_version("soon"), None);
+        assert_eq!(rust_version(""), None);
     }
 
     #[test]

@@ -11,13 +11,14 @@
   <a href="https://github.com/Liangdi/rsup/blob/main/LICENSE"><img src="https://img.shields.io/crates/l/rsup?style=flat-square" alt="License: MIT"></a>
 </p>
 
-> rsup is a lightweight native GUI for the local Rust development environment: toolchains, `cargo install`ed crates, registry mirrors and registry tokens. It is built with Rust and GPUI.
+> rsup is a lightweight native GUI for the local Rust development environment: toolchains, `cargo install`ed crates, registry mirrors and registry tokens, and the Cargo project it is opened in. It is built with Rust and GPUI.
 > This README, like the app's interface, is in Chinese.
 
 ## 简介
 
 rsup 是一个用 Rust 和 GPUI（[gpui-kit](https://crates.io/crates/gpui-kit)）编写的桌面应用，用来查看和管理本地的 Rust 开发环境：
 
+- **当前项目**：所在 Cargo 项目的版本、依赖和依赖树
 - **工具链**：rustup 安装的工具链、组件和编译目标
 - **全局包**：`cargo install` 安装的命令行工具
 - **配置**：`~/.cargo/config.toml` 里的镜像源
@@ -48,6 +49,17 @@ rsup 是一个用 Rust 和 GPUI（[gpui-kit](https://crates.io/crates/gpui-kit)�
 - 向 registry 的稀疏索引查询最新版本，可以勾选多个包一起更新，也可以全部更新
 - 更新沿用原来的安装参数（registry、features、profile、target），新版本替换旧版本
 - 卸载，执行前需要确认
+
+### 当前项目
+
+在 Cargo 项目里启动 rsup（在项目或其子目录里运行 `rsup`，或 `rsup <目录>`），或者点窗口右上角的按钮选择项目目录，侧栏会出现「当前项目」：
+
+- 项目信息：包名和版本、edition、`rust-version`、许可证，以及项目使用的工具链（依次看 `rust-toolchain.toml`、目录覆盖和默认工具链，并标明它是否已安装）
+- 依赖：列出直接依赖的用途（依赖、构建、开发）、来源（crates.io、其他 registry、Git 仓库或本地路径）、版本要求和 `Cargo.lock` 里锁定的版本；向 registry 的稀疏索引查询最新版本，标出可以更新的依赖，版本要求之外的新版本（如新的主版本）单独提示
+- 更新依赖：更新所选、逐个更新或全部更新，执行的是项目工具链的 `cargo update`，只改动项目的 `Cargo.lock`，不改 `Cargo.toml`
+- 依赖树：`cargo tree` 的结果，可以展开、折叠、按包名筛选（命中的部分在包名里高亮），可以选择是否包含开发依赖
+
+查看不会改动项目：读取用的是 `cargo metadata --no-deps` 和 `cargo tree --locked`，项目还没有 `Cargo.lock`、或它与 `Cargo.toml` 对不上时，rsup 会说明原因，而不是替它生成。
 
 ### Registry
 

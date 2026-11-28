@@ -1,0 +1,2152 @@
+//! The Cargo project that is open: what it says of itself, what it depends on and which of that
+//! has a newer version, and its dependency tree.
+
+use std::{collections::BTreeSet, path::Path, rc::Rc};
+
+use gpui_kit::{
+    AnyElement, App, Context, Entity, FontWeight, IntoElement, Pixels, Render, SharedString,
+    Styled, Subscription, TestSupportExt as _, Window,
+    assets::IconName as CatalogIcon,
+    component::{
+        ActiveTheme, Disableable as _, Icon, IconName, Sizable as _, Theme,
+        button::{Button, ButtonVariants as _},
+        checkbox::Checkbox,
+        h_flex,
+        input::{Input, InputEvent, InputState},
+        label::Label,
+        list::ListItem,
+        spinner::Spinner,
+        tab::{Tab as TabItem, TabBar},
+        table::{Column, DataTable, TableDelegate, TableState},
+        tag::Tag,
+        tooltip::Tooltip,
+        tree::{TreeEntry, TreeEvent, TreeItem, TreeState, tree as tree_view},
+        v_flex,
+    },
+    div,
+    prelude::*,
+    px,
+};
+
+use super::{
+    state::{Loadable, ProjectState, RustState},
+    widgets::{self, Tone, ellipsis},
+};
+use crate::core::{
+    Dependency, DependencyUpdates, Project, ToolchainUse,
+    project::{
+        Origin,
+        tree::{self, Entry},
+    },
+};
+
+/// What the page shows of the project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Dependencies,
+    Tree,
+}
+
+pub struct ProjectPage {
+    state: Entity<RustState>,
+    tab: Tab,
+    table: Entity<TableState<DependenciesDelegate>>,
+    /// The dependencies picked in the table, to be brought up to date together.
+    picked: BTreeSet<String>,
+    tree: Entity<TreeState>,
+    /// The rows of the tree as it is shown, each under the last row before it that is less deep.
+    /// A row's place among them is what the tree knows it by.
+    shown: Vec<Entry>,
+    /// For each row of the tree, whether anything hangs under it.
+    parents: Vec<bool>,
+    /// The rows that are open, by their place; `None` until a tree is laid eyes on.
+    expanded: Option<BTreeSet<String>>,
+    /// What the tree was last built of, so that it is built again once that changes.
+    built: Option<Built>,
+    /// Whether what the packages are developed with is in the tree.
+    with_dev: bool,
+    filter: Entity<InputState>,
+    #[allow(dead_code)]
+    subscriptions: Vec<Subscription>,
+}
+
+/// What the tree was last built of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Built {
+    /// The first row of the tree, and how many rows there are: two trees differ in one of them.
+    first: String,
+    rows: usize,
+    query: String,
+    expanded: BTreeSet<String>,
+}
+
+impl ProjectPage {
+    pub fn new(state: &Entity<RustState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let page = cx.entity();
+        let tree = cx.new(|cx| TreeState::new(cx));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("筛选包"));
+        let mut this = Self {
+            state: state.clone(),
+            tab: Tab::Dependencies,
+            table: cx.new(|cx| {
+                // The page decides how wide every column is, so they are not dragged either.
+                TableState::new(DependenciesDelegate::empty(page), window, cx)
+                    .row_selectable(false)
+                    .col_movable(false)
+                    .col_resizable(false)
+            }),
+            picked: BTreeSet::new(),
+            tree,
+            shown: Vec::new(),
+            parents: Vec::new(),
+            expanded: None,
+            built: None,
+            with_dev: true,
+            filter,
+            subscriptions: Vec::new(),
+        };
+        this.subscriptions
+            .push(cx.observe(state, |this, _, cx| this.sync(cx)));
+        // Opening and closing a row is the tree's to do, and this page's to keep track of.
+        this.subscriptions
+            .push(cx.subscribe(&this.tree, |this, _, event: &TreeEvent, cx| {
+                let Some(expanded) = this.expanded.as_mut() else {
+                    return;
+                };
+                match event {
+                    TreeEvent::Expanded(id) => {
+                        expanded.insert(id.to_string());
+                    }
+                    TreeEvent::Collapsed(id) => {
+                        expanded.remove(id.as_str());
+                    }
+                }
+                cx.notify();
+            }));
+        this.subscriptions.push(
+            cx.subscribe(&this.filter, |this, _, event: &InputEvent, cx| {
+                if let InputEvent::Change = event {
+                    this.sync_tree(cx);
+                }
+            }),
+        );
+        this.sync(cx);
+        this
+    }
+
+    /// Copies what the state says of the project into the table and, while it shows, the tree.
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        self.sync_rows(cx);
+        if self.tab == Tab::Tree {
+            self.sync_tree(cx);
+        }
+    }
+
+    fn show(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.tab = tab;
+        if tab == Tab::Tree {
+            self.sync_tree(cx);
+        }
+        cx.notify();
+    }
+
+    /// Copies the project's dependencies into the table.
+    fn sync_rows(&mut self, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        let project = state.project.as_ref().and_then(|open| match &open.info {
+            Loadable::Loaded(info) => info.project.as_ref().ok(),
+            _ => None,
+        });
+        // A picked dependency that has nothing left to be updated to, or is gone, is no longer
+        // picked. While the registries are asked again, what they said last still stands.
+        if project.is_some()
+            && matches!(
+                state
+                    .project
+                    .as_ref()
+                    .and_then(|open| open.updates.as_ref()),
+                Some(Loadable::Loaded(_))
+            )
+        {
+            let outdated: BTreeSet<&str> = state
+                .outdated_dependencies()
+                .map(|(dependency, _)| dependency.name.as_str())
+                .collect();
+            self.picked.retain(|name| outdated.contains(name.as_str()));
+        }
+        let name_width = self.table.read(cx).delegate().name_width;
+        let delegate = DependenciesDelegate {
+            page: cx.entity(),
+            busy: state.job().is_some(),
+            updating: state.job().and_then(|job| job.target().map(str::to_string)),
+            picked: self.picked.clone(),
+            rows: project
+                .map(|project| {
+                    project
+                        .dependencies
+                        .iter()
+                        .map(|dependency| {
+                            let update = state.dependency_update(dependency);
+                            Row {
+                                update: dependency
+                                    .locked
+                                    .as_deref()
+                                    .and_then(|locked| {
+                                        update.and_then(|update| update.update_for(locked))
+                                    })
+                                    .map(str::to_string),
+                                latest: update.and_then(|update| update.latest.clone()),
+                                dependency: dependency.clone(),
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            members: project.map_or(0, |project| project.members.len()),
+            name_width,
+        };
+        self.table.update(cx, |table, cx| {
+            *table.delegate_mut() = delegate;
+            table.refresh(cx);
+        });
+    }
+
+    /// Gives the 名称 column the width the other columns leave in a table `width` wide, rounded
+    /// down so the columns never overflow into a horizontal scrollbar.
+    fn fit_name_column(&mut self, width: Pixels, cx: &mut Context<Self>) -> bool {
+        // The table draws a border of a pixel on each side, inside the width it is measured at.
+        let width = (f32::from(width) - FIXED_WIDTHS - 2.)
+            .floor()
+            .max(MIN_NAME_WIDTH);
+        self.table.update(cx, |table, cx| {
+            if width == table.delegate().name_width {
+                return false;
+            }
+            table.delegate_mut().name_width = width;
+            table.refresh(cx);
+            cx.notify();
+            true
+        })
+    }
+
+    /// Copies the dependency tree into the tree, reading it first unless it has been read.
+    fn sync_tree(&mut self, cx: &mut Context<Self>) {
+        self.state
+            .update(cx, |state, cx| state.ensure_tree(self.with_dev, cx));
+        let tree = self
+            .state
+            .read(cx)
+            .project
+            .as_ref()
+            .and_then(|open| match &open.tree {
+                Some(Loadable::Loaded(tree)) => Some(tree),
+                _ => None,
+            });
+        let Some(tree) = tree else {
+            // What was open belongs to a tree that is gone.
+            self.expanded = None;
+            self.built = None;
+            return;
+        };
+        let query = self.filter.read(cx).value().trim().to_lowercase();
+        // A filter leaves a package out together with the way down to it, so what is left is
+        // all to be seen.
+        let filtered = !query.is_empty();
+        let rows = if filtered {
+            tree::matching(&tree.entries, &query)
+        } else {
+            (0..tree.entries.len()).collect()
+        };
+        let shown: Vec<Entry> = rows.iter().map(|at| tree.entries[*at].clone()).collect();
+        let parents: Vec<bool> = shown
+            .windows(2)
+            .map(|pair| pair[1].depth == pair[0].depth + 1)
+            .chain([false])
+            .collect();
+        // A tree seen for the first time is open as far down as what the project depends on.
+        let expanded = self
+            .expanded
+            .get_or_insert_with(|| default_expanded(&shown));
+        let built = Built {
+            first: shown
+                .first()
+                .map(|entry| format!("{} {}", entry.name, entry.version))
+                .unwrap_or_default(),
+            rows: shown.len(),
+            query,
+            expanded: expanded.clone(),
+        };
+        if self.built.as_ref() == Some(&built) {
+            return;
+        }
+        let items = items(&shown, &parents, &built.expanded, filtered);
+        self.shown = shown;
+        self.parents = parents;
+        self.tree.update(cx, |state, cx| state.set_items(items, cx));
+        self.built = Some(built);
+    }
+
+    /// Opens every row of the tree.
+    fn expand_everything(&mut self, cx: &mut Context<Self>) {
+        let opened = (0..self.parents.len())
+            .filter(|at| self.parents[*at])
+            .map(|at| at.to_string())
+            .collect();
+        self.expanded = Some(opened);
+        self.sync_tree(cx);
+    }
+
+    /// Closes every row of the tree.
+    fn collapse_everything(&mut self, cx: &mut Context<Self>) {
+        self.expanded = Some(BTreeSet::new());
+        self.sync_tree(cx);
+    }
+
+    /// Picks `name` to be brought up to date together with the other picked dependencies, or
+    /// unpicks it.
+    fn toggle_pick(&mut self, name: &str, cx: &mut Context<Self>) {
+        if !self.picked.insert(name.to_string()) {
+            self.picked.remove(name);
+        }
+        self.sync_rows(cx);
+        cx.notify();
+    }
+
+    /// Picks every dependency with a newer version, or unpicks them all once they all are.
+    fn toggle_every(&mut self, cx: &mut Context<Self>) {
+        let outdated: Vec<String> = self
+            .table
+            .read(cx)
+            .delegate()
+            .outdated()
+            .map(str::to_string)
+            .collect();
+        if outdated.iter().all(|name| self.picked.contains(name)) {
+            self.picked.retain(|name| !outdated.contains(name));
+        } else {
+            self.picked.extend(outdated);
+        }
+        self.sync_rows(cx);
+        cx.notify();
+    }
+}
+
+/// The column of the checkboxes that pick dependencies to be brought up to date together.
+const PICK_WIDTH: f32 = 36.;
+const KINDS_WIDTH: f32 = 84.;
+const ORIGIN_WIDTH: f32 = 100.;
+const REQUIREMENT_WIDTH: f32 = 100.;
+const VERSION_WIDTH: f32 = 190.;
+const LATEST_WIDTH: f32 = 90.;
+const ACTIONS_WIDTH: f32 = 120.;
+/// Everything but the 名称 column, which takes the rest of the table.
+const FIXED_WIDTHS: f32 = PICK_WIDTH
+    + KINDS_WIDTH
+    + ORIGIN_WIDTH
+    + REQUIREMENT_WIDTH
+    + VERSION_WIDTH
+    + LATEST_WIDTH
+    + ACTIONS_WIDTH;
+const MIN_NAME_WIDTH: f32 = 140.;
+
+/// How much further each level of the tree hangs in than the one above.
+const INDENT: f32 = 16.;
+
+/// The rows open by default: the project and what it depends on directly.
+fn default_expanded(entries: &[Entry]) -> BTreeSet<String> {
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.depth < 2)
+        .map(|(at, _)| at.to_string())
+        .collect()
+}
+
+/// The tree the page shows: each row under the last row before it that is less deep.
+fn items(
+    entries: &[Entry],
+    parents: &[bool],
+    expanded: &BTreeSet<String>,
+    all_open: bool,
+) -> Vec<TreeItem> {
+    let mut open: Vec<(usize, TreeItem)> = Vec::new();
+    let mut roots = Vec::new();
+    for (at, entry) in entries.iter().enumerate() {
+        close(&mut open, &mut roots, entry.depth);
+        let opened = parents[at] && (all_open || expanded.contains(&at.to_string()));
+        open.push((
+            entry.depth,
+            TreeItem::new(at.to_string(), format!("{} v{}", entry.name, entry.version))
+                .expanded(opened),
+        ));
+    }
+    close(&mut open, &mut roots, 0);
+    roots
+}
+
+/// Closes the rows still open that take no dependency at `depth` or below: the innermost first,
+/// so that each hangs under the one it hung under. Those of them that hung under nothing are
+/// among the roots.
+fn close(open: &mut Vec<(usize, TreeItem)>, roots: &mut Vec<TreeItem>, depth: usize) {
+    while open.last().is_some_and(|(at, _)| *at >= depth) {
+        let (_, item) = open.pop().expect("checked to be there");
+        match open.last_mut() {
+            Some((_, parent)) => parent.children.push(item),
+            None => roots.push(item),
+        }
+    }
+}
+
+impl Render for ProjectPage {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let cx = &*cx;
+        let state = self.state.read(cx);
+        let Some(open) = &state.project else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme().clone();
+        let loaded = match &open.info {
+            Loadable::Loaded(info) => Some(info),
+            _ => None,
+        };
+        let (body, project) = match &open.info {
+            Loadable::Loading => (widgets::loading(cx), None),
+            Loadable::Failed(message) => (widgets::failure(message), None),
+            Loadable::Loaded(info) => match &info.project {
+                Ok(project) => {
+                    let body = match self.tab {
+                        Tab::Dependencies => self.dependencies(project, &theme, cx),
+                        Tab::Tree => self.dependency_tree(&theme, cx),
+                    };
+                    (body, Some(project))
+                }
+                Err(message) => (widgets::failure(message), None),
+            },
+        };
+        v_flex()
+            .size_full()
+            .child(header(
+                open,
+                loaded.map(|info| (info.project.as_ref(), &info.toolchain)),
+                &theme,
+            ))
+            .when_some(project, |this, project| this.child(self.tabs(project, cx)))
+            .child(div().flex_1().min_h_0().child(body))
+            .into_any_element()
+    }
+}
+
+/// What the project says of itself: its name and version, where it is, and what builds it.
+fn header<'a>(
+    open: &ProjectState,
+    info: Option<(Result<&'a Project, &'a String>, &'a ToolchainUse)>,
+    theme: &Theme,
+) -> AnyElement {
+    let (name, version, facts) = match info {
+        Some((Ok(project), toolchain)) => (
+            project
+                .package
+                .as_ref()
+                .map(|package| package.name.clone())
+                .unwrap_or_else(|| directory_name(&project.workspace_root)),
+            project
+                .package
+                .as_ref()
+                .map(|package| package.version.clone()),
+            facts(project, toolchain),
+        ),
+        // Until it is read, the name of its directory is all that is known of it.
+        _ => (directory_name(&open.root), None, Vec::new()),
+    };
+    v_flex()
+        .flex_shrink_0()
+        .gap_1p5()
+        .px_4()
+        .py_3()
+        .border_b_1()
+        .border_color(theme.border)
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_2()
+                .child(Icon::new(CatalogIcon::Package).text_color(theme.muted_foreground))
+                .child(
+                    Label::new(name)
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .when_some(version, |this, version| {
+                    this.child(Tag::primary().small().child(version))
+                })
+                .child(div().flex_1())
+                .children(facts.iter().map(Fact::tag)),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_1()
+                .pl(px(24.))
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .font_family(theme.mono_font_family.clone())
+                .child(
+                    div()
+                        .id("project-path")
+                        .test_support()
+                        .min_w_0()
+                        .child(ellipsis(shown_path(&open.root))),
+                )
+                .child(widgets::reveal_button("reveal-project", &open.root)),
+        )
+        .into_any_element()
+}
+
+/// One thing worth knowing at a glance about a project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Fact {
+    id: &'static str,
+    /// Whether it is of something that is not as it should be.
+    warning: bool,
+    text: String,
+    /// What else there is to say of it.
+    tip: Option<String>,
+}
+
+/// What is worth knowing at a glance: the edition, the oldest rustc, the licence, and the
+/// toolchain the project is built with.
+fn facts(project: &Project, toolchain: &ToolchainUse) -> Vec<Fact> {
+    let mut facts = Vec::new();
+    if let Some(package) = &project.package {
+        facts.push(said(
+            "project-edition",
+            format!("edition {}", package.edition),
+        ));
+        if let Some(rust_version) = &package.rust_version {
+            facts.push(tipped(
+                "project-rust-version",
+                format!("rust-version {rust_version}"),
+                "项目支持的最旧 rustc",
+            ));
+        }
+        if let Some(license) = &package.license {
+            facts.push(said("project-license", clip(license)));
+        }
+    } else {
+        facts.push(said("project-workspace", "workspace"));
+        facts.push(said(
+            "project-members",
+            format!("{} 个成员", project.members.len()),
+        ));
+    }
+    if toolchain.name.is_empty() {
+        return facts;
+    }
+    if !toolchain.installed {
+        facts.push(Fact {
+            id: "project-toolchain",
+            warning: true,
+            text: format!("{} 未安装", toolchain.name),
+            tip: Some("项目要求的工具链没有安装，用默认工具链的 cargo 读取".into()),
+        });
+        return facts;
+    }
+    // Beside the rustc it holds, a toolchain is worth reading by its channel alone.
+    let text = match &toolchain.rustc {
+        Some(rustc) if rustc != &toolchain.channel => {
+            format!("{} · rustc {rustc}", toolchain.channel)
+        }
+        _ => toolchain.channel.clone(),
+    };
+    facts.push(Fact {
+        id: "project-toolchain",
+        warning: false,
+        text,
+        tip: toolchain.chosen_by.as_ref().map(|file| {
+            format!(
+                "由 {} 指定",
+                file.file_name().unwrap_or_default().to_string_lossy()
+            )
+        }),
+    });
+    facts
+}
+
+fn said(id: &'static str, text: impl Into<String>) -> Fact {
+    Fact {
+        id,
+        warning: false,
+        text: text.into(),
+        tip: None,
+    }
+}
+
+fn tipped(id: &'static str, text: impl Into<String>, tip: &str) -> Fact {
+    Fact {
+        tip: Some(tip.into()),
+        ..said(id, text)
+    }
+}
+
+impl Fact {
+    /// A tag that says it, with what else there is to say of it over it.
+    fn tag(&self) -> AnyElement {
+        let kind = if self.warning {
+            Tag::warning()
+        } else {
+            Tag::secondary()
+        };
+        div()
+            .id(self.id)
+            .test_support()
+            .child(kind.small().child(SharedString::from(self.text.clone())))
+            .when_some(self.tip.clone().map(SharedString::from), |this, tip| {
+                this.tooltip(move |_, cx| cx.new(|_| Tooltip::new(tip.clone())).into())
+            })
+            .into_any_element()
+    }
+}
+
+/// A licence as a tag has room for it.
+fn clip(license: &str) -> String {
+    const ROOM: usize = 32;
+    if license.chars().count() <= ROOM {
+        return license.to_string();
+    }
+    let mut clipped: String = license.chars().take(ROOM - 1).collect();
+    clipped.push('…');
+    clipped
+}
+
+/// The name of the directory a path ends in.
+fn directory_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// The path as it reads shortest: the home directory as `~`.
+fn shown_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    std::env::var("HOME")
+        .ok()
+        .filter(|home| !home.is_empty())
+        .and_then(|home| text.strip_prefix(home.as_str()))
+        // A directory that only starts like the home directory is not in it.
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        .map_or_else(|| text.clone(), |rest| format!("~{rest}"))
+}
+
+/// A tab with an icon before its name: a tab of the bar's own shows either the one or the other.
+fn tab(icon: CatalogIcon, name: impl Into<SharedString>) -> TabItem {
+    let name: SharedString = name.into();
+    TabItem::new().aria_label(name.clone()).child(
+        h_flex()
+            .items_center()
+            .gap_1p5()
+            .child(Icon::new(icon).small())
+            .child(name),
+    )
+}
+
+impl ProjectPage {
+    /// The two ways of looking at the dependencies, and which of them shows.
+    fn tabs(&self, project: &Project, cx: &Context<Self>) -> AnyElement {
+        let view = cx.entity();
+        h_flex()
+            .flex_shrink_0()
+            .gap_2()
+            .px_4()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                TabBar::new("project-tabs")
+                    .underline()
+                    .small()
+                    .selected_index(usize::from(self.tab == Tab::Tree))
+                    .child(tab(
+                        CatalogIcon::Package,
+                        format!("依赖 {}", project.dependencies.len()),
+                    ))
+                    .child(tab(CatalogIcon::ListTree, "依赖树"))
+                    .on_click(move |at: &usize, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.show(
+                                if *at == 0 {
+                                    Tab::Dependencies
+                                } else {
+                                    Tab::Tree
+                                },
+                                cx,
+                            )
+                        })
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// The project's dependencies, which of them have a newer version, and what updates them.
+    fn dependencies(&self, project: &Project, theme: &Theme, cx: &Context<Self>) -> AnyElement {
+        let (total, members) = {
+            let table = self.table.read(cx);
+            (table.delegate().rows.len(), table.delegate().members)
+        };
+        let view = cx.entity();
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .child(toolbar(self.state.read(cx), self.picked.len(), cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    // Whenever the table is laid out, the 名称 column is fitted to how wide it is.
+                    .on_children_prepainted(move |children, window, cx| {
+                        if let Some(width) = children.first().map(|bounds| bounds.size.width)
+                            && view.update(cx, |this, cx| this.fit_name_column(width, cx))
+                        {
+                            // The table is already laid out for this frame, so ask for another,
+                            // in which its re-render shows the new width.
+                            window.request_animation_frame();
+                        }
+                    })
+                    .child(DataTable::new(&self.table).stripe(true)),
+            )
+            .child(
+                h_flex()
+                    .id("project-dependency-count")
+                    .test_support()
+                    .flex_shrink_0()
+                    .gap_3()
+                    .px_4()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("直接依赖 {total} 个"))
+                    .when(members > 1, |this| {
+                        this.child(format!("来自 {members} 个包"))
+                    })
+                    .child(match &project.lock {
+                        Some(lock) => format!("Cargo.lock 共 {} 个包", lock.len()),
+                        None => "还没有 Cargo.lock：构建一次或点“全部更新”会生成".to_string(),
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// The dependency tree as `cargo tree` prints it, a package under whoever depends on it.
+    fn dependency_tree(&self, theme: &Theme, cx: &Context<Self>) -> AnyElement {
+        let Some(tree) = self
+            .state
+            .read(cx)
+            .project
+            .as_ref()
+            .and_then(|open| open.tree.as_ref())
+        else {
+            return widgets::loading(cx);
+        };
+        let query = self.filter.read(cx).value().trim().to_lowercase();
+        let filtered = !query.is_empty();
+        let (body, count) = match tree {
+            Loadable::Loading => (widgets::loading(cx), None),
+            Loadable::Failed(message) => (widgets::failure(message), None),
+            Loadable::Loaded(tree) if tree.entries.is_empty() => (
+                widgets::empty_state(
+                    CatalogIcon::ListTree,
+                    "项目没有依赖",
+                    "在 Cargo.toml 的 [dependencies] 里写的包会显示在这里。",
+                )
+                .into_any_element(),
+                None,
+            ),
+            Loadable::Loaded(tree) => {
+                // What the tree shows is looked up by the place a row has among the rows.
+                let rows = Rc::new(Rows {
+                    entries: self.shown.clone(),
+                    parents: self.parents.clone(),
+                    query,
+                });
+                let body = tree_view(&self.tree, move |_, entry: &TreeEntry, _, _, cx| {
+                    tree_row(entry, &rows, cx)
+                })
+                .size_full();
+                let count = if filtered {
+                    let mut packages: Vec<(&str, &str)> = self
+                        .shown
+                        .iter()
+                        .map(|entry| (entry.name.as_str(), entry.version.as_str()))
+                        .collect();
+                    packages.sort_unstable();
+                    packages.dedup();
+                    format!("匹配 {} 个包", packages.len())
+                } else {
+                    format!("共 {} 个包，{} 行", tree.packages, tree.entries.len())
+                };
+                (body.into_any_element(), Some(count))
+            }
+        };
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .child(self.tree_toolbar(cx))
+            .child(div().flex_1().min_h_0().child(body))
+            .when_some(count, |this, count| {
+                this.child(
+                    h_flex()
+                        .id("project-tree-count")
+                        .test_support()
+                        .flex_shrink_0()
+                        .px_4()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(count),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn tree_toolbar(&self, cx: &Context<Self>) -> AnyElement {
+        let view = cx.entity();
+        h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_3()
+            .px_4()
+            .pt_3()
+            .pb_2()
+            .child(
+                Checkbox::new("tree-with-dev")
+                    .label("含开发依赖")
+                    .checked(self.with_dev)
+                    .tooltip("把 [dev-dependencies] 也画进树里")
+                    .on_click(move |checked: &bool, _, cx| {
+                        let with_dev = *checked;
+                        view.update(cx, |this, cx| {
+                            this.with_dev = with_dev;
+                            this.expanded = None;
+                            this.sync_tree(cx);
+                            cx.notify();
+                        })
+                    }),
+            )
+            .child(
+                div()
+                    .w(px(240.))
+                    .child(Input::new(&self.filter).small().prefix(IconName::Search)),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("tree-expand-all")
+                    .ghost()
+                    .small()
+                    .label("全部展开")
+                    .on_click(cx.listener(|this, _, _, cx| this.expand_everything(cx))),
+            )
+            .child(
+                Button::new("tree-collapse-all")
+                    .ghost()
+                    .small()
+                    .label("全部折叠")
+                    .on_click(cx.listener(|this, _, _, cx| this.collapse_everything(cx))),
+            )
+            .into_any_element()
+    }
+}
+
+/// What the rows of the tree are drawn from.
+struct Rows {
+    /// The rows as they are shown, each under the last row before it that is less deep.
+    entries: Vec<Entry>,
+    /// Whether each row has a row hanging under it.
+    parents: Vec<bool>,
+    /// What the names are looked through for, in lower case; empty when for nothing.
+    query: String,
+}
+
+/// One row of the tree: a package, its version, where it lives, and whether its dependencies were
+/// left out as shown above.
+fn tree_row(entry: &TreeEntry, rows: &Rc<Rows>, cx: &App) -> ListItem {
+    let at = entry.item().id.parse::<usize>().unwrap_or_default();
+    let Some(data) = rows.entries.get(at) else {
+        return ListItem::new(("tree-row", at));
+    };
+    let parent = rows.parents.get(at).copied().unwrap_or_default();
+    let theme = cx.theme();
+    let muted = theme.muted_foreground;
+    // A place as wide as the chevron of a row that has one, so that names line up.
+    let chevron = div()
+        .w(px(16.))
+        .flex()
+        .justify_center()
+        .when(parent, |this| {
+            this.child(
+                Icon::new(if entry.is_expanded() {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .xsmall()
+                .text_color(muted),
+            )
+        });
+    ListItem::new(("tree-row", at))
+        .pl(px(8. + INDENT * data.depth as f32))
+        .pr_2()
+        .py_0()
+        .text_sm()
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .child(chevron)
+                .child(
+                    h_flex()
+                        .id(("tree-name", at))
+                        .test_support()
+                        .font_weight(FontWeight::MEDIUM)
+                        .children(name_runs(&data.name, &rows.query, theme)),
+                )
+                .child(div().text_color(muted).child(data.version.clone()))
+                .when_some(data.detail.clone(), |this, detail| {
+                    this.child(ellipsis(detail).text_color(muted))
+                })
+                .when(data.repeated, |this| {
+                    this.child(
+                        div()
+                            .id(("tree-repeat", at))
+                            .test_support()
+                            .text_color(muted)
+                            .child("(*)"),
+                    )
+                }),
+        )
+}
+
+/// The name of a package as a row of the tree shows it, each time the query is in it marked,
+/// so that it is told from the rows kept only as the way down to a match.
+fn name_runs(name: &str, query: &str, theme: &Theme) -> Vec<AnyElement> {
+    let mut marks = 0usize;
+    tree::hits(name, query)
+        .into_iter()
+        .map(|(run, hit)| {
+            if !hit {
+                return div().child(run.to_string()).into_any_element();
+            }
+            marks += 1;
+            div()
+                .id(("tree-hit", marks))
+                .test_support()
+                .px_0p5()
+                .rounded_sm()
+                .bg(theme.info.opacity(0.15))
+                .text_color(theme.info)
+                .font_weight(FontWeight::BOLD)
+                .child(run.to_string())
+                .into_any_element()
+        })
+        .collect()
+}
+
+/// The buttons above the table, with what the last check of the registries found beside them.
+fn toolbar(state: &RustState, picked: usize, cx: &Context<ProjectPage>) -> AnyElement {
+    let busy = state.job().is_some();
+    let outdated = state.outdated_dependencies().count();
+    let checked = state
+        .project
+        .as_ref()
+        .and_then(|open| open.updates.as_ref());
+    let checking = matches!(checked, Some(Loadable::Loading));
+    let mut lines: Vec<AnyElement> = Vec::new();
+    match checked {
+        None => {}
+        Some(Loadable::Loading) => lines.push(widgets::note(
+            Spinner::new().xsmall(),
+            Tone::Muted,
+            "正在检查更新…",
+            cx,
+        )),
+        Some(Loadable::Failed(message)) => lines.push(widgets::note(
+            Icon::new(IconName::CircleAlert).small(),
+            Tone::Danger,
+            format!("检查更新失败：{message}"),
+            cx,
+        )),
+        Some(Loadable::Loaded(found)) => lines.extend(
+            check_notes(found, outdated)
+                .into_iter()
+                .map(|(tone, text)| widgets::note(mark(tone), tone, text, cx)),
+        ),
+    }
+    let mut lines = lines.into_iter();
+    let first = lines.next().unwrap_or_else(|| div().into_any_element());
+    v_flex()
+        .flex_shrink_0()
+        .gap_2()
+        .px_4()
+        .pt_3()
+        .pb_2()
+        .child(
+            h_flex()
+                .w_full()
+                .items_start()
+                .gap_2()
+                .child(
+                    Button::new("check-dependency-updates")
+                        .small()
+                        .label("检查更新")
+                        .loading(checking)
+                        .tooltip("向 registry 查询这些依赖的最新版本")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state
+                                .update(cx, |state, cx| state.check_dependency_updates(cx))
+                        })),
+                )
+                .when(picked > 0, |this| {
+                    this.child(
+                        Button::new("update-picked")
+                            .small()
+                            .label(format!("更新所选（{picked}）"))
+                            .disabled(busy)
+                            .tooltip("逐个执行 cargo update -p，中途可以取消")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let picked: Vec<String> =
+                                    this.picked.iter().cloned().collect();
+                                this.state.update(cx, |state, cx| {
+                                    state.update_dependencies(Some(&picked), cx)
+                                })
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("update-dependencies")
+                        .small()
+                        .outline()
+                        .label("全部更新")
+                        .disabled(busy)
+                        .tooltip("执行 cargo update：把 Cargo.lock 里的全部依赖（含间接依赖）更新到版本要求允许的最新版本")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state
+                                .update(cx, |state, cx| state.update_every_dependency(cx))
+                        })),
+                )
+                .child(div().flex_1().min_w_0().child(first)),
+        )
+        .children(lines)
+        .into_any_element()
+}
+
+/// The small mark a line under the toolbar starts with.
+fn mark(tone: Tone) -> AnyElement {
+    match tone {
+        Tone::Muted => Icon::new(IconName::Info).small().into_any_element(),
+        Tone::Danger => Icon::new(IconName::CircleAlert).small().into_any_element(),
+    }
+}
+
+/// What a check of the registries found, in as many lines as it takes: what is to be updated,
+/// and what could not be found out.
+fn check_notes(found: &DependencyUpdates, outdated: usize) -> Vec<(Tone, String)> {
+    let mut lines = Vec::new();
+    if found.checked > 0 {
+        let mut text = if outdated == 0 {
+            format!("上次检查：{} 个依赖都已是最新", found.checked)
+        } else {
+            format!("上次检查：{outdated} 个依赖可以更新")
+        };
+        // A dependency from a git repository or a local directory has no registry to be asked
+        // about.
+        let behind = found
+            .found
+            .iter()
+            .filter(|found| found.latest.is_some())
+            .count();
+        if behind > 0 {
+            text.push_str(&format!("，{behind} 个有版本要求之外的更新"));
+        }
+        if found.skipped > 0 {
+            text.push_str(&format!(
+                "（另有 {} 个来自 git 或本地目录，不参与检查）",
+                found.skipped
+            ));
+        }
+        lines.push((Tone::Muted, text));
+    } else if found.failed.is_empty() {
+        lines.push((
+            Tone::Muted,
+            "没有可以检查的依赖：只有来自 registry 的依赖能查到新版本".to_string(),
+        ));
+    }
+    if !found.failed.is_empty() {
+        let names = found
+            .failed
+            .iter()
+            .map(|(name, reason)| format!("{name}（{reason}）"))
+            .collect::<Vec<_>>()
+            .join("、");
+        lines.push((Tone::Danger, format!("无法检查：{names}")));
+    }
+    lines
+}
+
+/// A dependency as a row of the table shows it.
+struct Row {
+    dependency: Dependency,
+    /// The version an update would take it to, while the last check says there is one.
+    update: Option<String>,
+    /// The newest version there is, when the requirement does not admit it.
+    latest: Option<String>,
+}
+
+/// What the table shows: the project's dependencies, and how many packages ask for them.
+struct DependenciesDelegate {
+    rows: Vec<Row>,
+    members: usize,
+    /// How wide the page is, minus the fixed columns; the 名称 column is laid out to it.
+    name_width: f32,
+    /// Where a row's buttons lead.
+    page: Entity<ProjectPage>,
+    /// Whether a command is changing the project, during which none is started.
+    busy: bool,
+    /// The dependency the command that runs is updating, if any.
+    updating: Option<String>,
+    /// The dependencies picked to be brought up to date together.
+    picked: BTreeSet<String>,
+}
+
+impl DependenciesDelegate {
+    fn empty(page: Entity<ProjectPage>) -> Self {
+        Self {
+            rows: Vec::new(),
+            members: 0,
+            name_width: MIN_NAME_WIDTH,
+            page,
+            busy: false,
+            updating: None,
+            picked: BTreeSet::new(),
+        }
+    }
+
+    /// The dependencies with a newer version.
+    fn outdated(&self) -> impl Iterator<Item = &str> + '_ {
+        self.rows
+            .iter()
+            .filter(|row| row.update.is_some())
+            .map(|row| row.dependency.name.as_str())
+    }
+}
+
+impl TableDelegate for DependenciesDelegate {
+    fn columns_count(&self, _: &App) -> usize {
+        8
+    }
+
+    fn rows_count(&self, _: &App) -> usize {
+        self.rows.len()
+    }
+
+    fn column(&self, col_ix: usize, _: &App) -> Column {
+        match col_ix {
+            0 => Column::new("pick", "")
+                .width(px(PICK_WIDTH))
+                .selectable(false),
+            1 => Column::new("name", "名称").width(px(self.name_width.max(MIN_NAME_WIDTH))),
+            2 => Column::new("kinds", "用途").width(px(KINDS_WIDTH)),
+            3 => Column::new("origin", "来源").width(px(ORIGIN_WIDTH)),
+            4 => Column::new("requirement", "版本要求").width(px(REQUIREMENT_WIDTH)),
+            5 => Column::new("version", "版本").width(px(VERSION_WIDTH)),
+            6 => Column::new("latest", "最新").width(px(LATEST_WIDTH)),
+            _ => Column::new("actions", "操作").width(px(ACTIONS_WIDTH)),
+        }
+    }
+
+    /// The head of the pick column picks, or unpicks, every dependency that has a newer version.
+    fn render_th(
+        &mut self,
+        col_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        if col_ix != 0 {
+            return div()
+                .w_full()
+                .child(self.column(col_ix, cx).name)
+                .into_any_element();
+        }
+        let outdated = self.outdated().count();
+        let picked = self
+            .outdated()
+            .filter(|name| self.picked.contains(*name))
+            .count();
+        let page = self.page.clone();
+        Checkbox::new("pick-outdated")
+            .checked(picked > 0 && picked == outdated)
+            .indeterminate(picked > 0 && picked < outdated)
+            .disabled(self.busy || outdated == 0)
+            .tooltip("全选或取消全选有新版本的依赖")
+            .on_click(move |_, _, cx| page.update(cx, |this, cx| this.toggle_every(cx)))
+            .into_any_element()
+    }
+
+    fn render_td(
+        &mut self,
+        row_ix: usize,
+        col_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let Some(row) = self.rows.get(row_ix) else {
+            return div().into_any_element();
+        };
+        let dependency = &row.dependency;
+        let theme = cx.theme();
+        match col_ix {
+            0 => match (&row.update, dependency.locked.as_ref()) {
+                (Some(_), Some(_)) => pick_cell(
+                    row,
+                    self.picked.contains(&dependency.name),
+                    self.busy,
+                    &self.page,
+                ),
+                _ => div().into_any_element(),
+            },
+            1 => div()
+                .font_weight(FontWeight::MEDIUM)
+                .child(dependency.name.clone())
+                .into_any_element(),
+            2 => ellipsis(
+                dependency
+                    .kinds
+                    .iter()
+                    .map(|kind| kind.label())
+                    .collect::<Vec<_>>()
+                    .join("、"),
+            )
+            .text_color(theme.muted_foreground)
+            .into_any_element(),
+            3 => origin_cell(&dependency.origin, &dependency.name, theme),
+            4 => ellipsis(dependency.requirement.clone())
+                .text_color(theme.muted_foreground)
+                .font_family(theme.mono_font_family.clone())
+                .into_any_element(),
+            5 => version(dependency.locked.as_deref(), row.update.as_deref(), theme),
+            6 => match &row.latest {
+                Some(latest) => {
+                    let tip = format!(
+                        "有版本要求之外的更新：要更新到 {latest}，得先改 Cargo.toml 里的版本要求"
+                    );
+                    div()
+                        .id(format!("latest/{}", dependency.name))
+                        .test_support()
+                        .text_color(theme.warning)
+                        .child(latest.clone())
+                        .tooltip(move |_, cx| cx.new(|_| Tooltip::new(tip.clone())).into())
+                        .into_any_element()
+                }
+                None => div().into_any_element(),
+            },
+            _ => {
+                let page = self.page.clone();
+                let name = dependency.name.clone();
+                let (update, busy) = (row.update.clone(), self.busy);
+                let updating = self.updating.as_deref() == Some(name.as_str());
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_1()
+                    .pr_2()
+                    .when_some(update, |this, update| {
+                        if updating {
+                            this.child(Spinner::new().xsmall())
+                                .child(Tag::info().small().child("更新中"))
+                        } else {
+                            let page = page.clone();
+                            let name = name.clone();
+                            this.child(
+                                Button::new(format!("update/{}", name))
+                                    .small()
+                                    .outline()
+                                    .label("更新")
+                                    .tooltip(format!(
+                                        "执行 cargo update -p {name}，更新到 {update}"
+                                    ))
+                                    .disabled(busy)
+                                    .on_click(move |_, _, cx| {
+                                        page.update(cx, |this, cx| this.update(&name, cx))
+                                    }),
+                            )
+                        }
+                    })
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
+        let row = self.rows.get(row_ix)?;
+        let dependency = &row.dependency;
+        Some(
+            match col_ix {
+                0 => match (&row.update, self.picked.contains(&dependency.name)) {
+                    (Some(_), true) => "已勾选".to_string(),
+                    _ => String::new(),
+                },
+                1 => dependency.name.clone(),
+                2 => dependency
+                    .kinds
+                    .iter()
+                    .map(|kind| kind.label())
+                    .collect::<Vec<_>>()
+                    .join("、"),
+                3 => dependency.origin.label(),
+                4 => dependency.requirement.clone(),
+                5 => row.update.as_ref().map_or_else(
+                    || {
+                        dependency
+                            .locked
+                            .clone()
+                            .unwrap_or_else(|| "未锁定".to_string())
+                    },
+                    |update| {
+                        format!(
+                            "{} → {update}",
+                            dependency.locked.as_deref().unwrap_or("未锁定")
+                        )
+                    },
+                ),
+                6 => row.latest.clone().unwrap_or_default(),
+                _ => match &row.update {
+                    Some(_) => "更新".to_string(),
+                    None => String::new(),
+                },
+            }
+            .into(),
+        )
+    }
+
+    fn render_empty(
+        &mut self,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        widgets::empty_state(
+            CatalogIcon::Package,
+            "项目没有直接依赖",
+            "在 Cargo.toml 的 [dependencies] 里写的包会显示在这里。",
+        )
+    }
+
+    fn loading(&self, _: &App) -> bool {
+        false
+    }
+}
+
+/// The checkbox that picks a dependency to be brought up to date with the others picked. One with
+/// no newer version to go to has none.
+fn pick_cell(row: &Row, picked: bool, busy: bool, page: &Entity<ProjectPage>) -> AnyElement {
+    let page = page.clone();
+    let name = row.dependency.name.clone();
+    Checkbox::new(format!("pick/{}", name))
+        .checked(picked)
+        .disabled(busy)
+        .accessibility_label(format!("选择 {name}"))
+        .on_click(move |_, _, cx| page.update(cx, |this, cx| this.toggle_pick(&name, cx)))
+        .into_any_element()
+}
+
+/// The version the lock file holds, and where an update would take it.
+fn version(locked: Option<&str>, update: Option<&str>, theme: &Theme) -> AnyElement {
+    let Some(locked) = locked else {
+        return div()
+            .text_color(theme.muted_foreground)
+            .child("未锁定")
+            .into_any_element();
+    };
+    let Some(update) = update else {
+        return div()
+            .text_color(theme.muted_foreground)
+            .child(locked.to_string())
+            .into_any_element();
+    };
+    h_flex()
+        .items_center()
+        .gap_1()
+        .child(
+            div()
+                .text_color(theme.muted_foreground)
+                .child(locked.to_string()),
+        )
+        .child(
+            Icon::new(IconName::ArrowRight)
+                .xsmall()
+                .text_color(theme.success),
+        )
+        .child(
+            div()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.success)
+                .child(update.to_string()),
+        )
+        .into_any_element()
+}
+
+/// A tag naming where a dependency comes from, in the color of what that is.
+fn origin_cell(origin: &Origin, name: &str, theme: &Theme) -> AnyElement {
+    let tag = match origin {
+        Origin::CratesIo => Tag::secondary(),
+        Origin::Registry { .. } | Origin::Git(_) => Tag::info(),
+        Origin::Path => Tag::warning(),
+    };
+    div()
+        .id(format!("origin/{name}"))
+        .child(tag.outline().small().child(origin.label()))
+        .text_color(theme.muted_foreground)
+        .when_some(origin.location().map(SharedString::from), |this, tip| {
+            this.tooltip(move |_, cx| cx.new(|_| Tooltip::new(tip.clone())).into())
+        })
+        .into_any_element()
+}
+
+impl ProjectPage {
+    fn update(&mut self, name: &str, cx: &mut Context<Self>) {
+        let only = [name.to_string()];
+        self.state
+            .update(cx, |state, cx| state.update_dependencies(Some(&only), cx));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use gpui_kit::{
+        AnyWindowHandle, Bounds, ElementId, Pixels, Point, TestAppContext, WindowBounds,
+        WindowOptions, px, size, test::TestWindowExt,
+    };
+
+    use super::*;
+    use crate::core::project::Info;
+    use crate::ui::{
+        state::RustState,
+        test_support::{dependency_tree, fake_installation, project_state, snapshot_of},
+    };
+
+    /// How wide the page is beside the sidebar in the window as it opens.
+    const PAGE_WIDTH: f32 = 904.;
+
+    /// The page of the project of `project_state`, in a window of its own.
+    #[cfg(unix)]
+    fn open(
+        cx: &mut TestAppContext,
+    ) -> (
+        AnyWindowHandle,
+        Entity<ProjectPage>,
+        Entity<RustState>,
+        PathBuf,
+    ) {
+        let home = fake_installation();
+        cx.update(|cx| {
+            let state = cx.new(|_| {
+                let mut state = RustState::with_log(Vec::new());
+                state.snapshot = Some(snapshot_of(&home, &[]));
+                state.project = Some(project_state(&home));
+                state
+            });
+            let bounds = Bounds {
+                origin: Point::default(),
+                size: size(px(PAGE_WIDTH), px(640.)),
+            };
+            let (window, page) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| ProjectPage::new(&state, window, cx)),
+            )
+            .expect("to open a window");
+            (window, page, state, home)
+        })
+    }
+
+    /// The dependencies picked, by name.
+    fn picked(page: &Entity<ProjectPage>, cx: &mut TestAppContext) -> Vec<String> {
+        cx.update(|cx| page.read(cx).picked.iter().cloned().collect())
+    }
+
+    /// What the table shows once it has settled: what the button that updates the picked
+    /// dependencies says, when there is one.
+    fn button(window: AnyWindowHandle, cx: &mut TestAppContext) -> Option<String> {
+        window
+            .update(cx, |_, window, cx| {
+                // The first frame fits the last column; the next ones draw the table as fitted.
+                for _ in 0..3 {
+                    window.render_frame(cx);
+                }
+                window
+                    .try_find("update-picked")
+                    .map(|found| found.label().unwrap_or_default().to_string())
+            })
+            .unwrap()
+    }
+
+    fn click(window: AnyWindowHandle, cx: &mut TestAppContext, id: impl Into<ElementId>) {
+        window
+            .update(cx, |_, window, cx| window.click(id, cx))
+            .unwrap();
+    }
+
+    /// Whether the name of a package one level deeper in the tree starts [`INDENT`] further in
+    /// than the one it hangs under, give or take what a chevron and a blank differ in width.
+    fn hangs(deeper: Option<Pixels>, under: Option<Pixels>) {
+        let (deeper, under) = (
+            deeper.expect("the row shows"),
+            under.expect("the row shows"),
+        );
+        assert!(
+            (f32::from(deeper - under) - INDENT).abs() <= 3.,
+            "{deeper:?} does not hang one level in from {under:?}"
+        );
+    }
+
+    /// Where the name of the package in row `at` of the tree was laid out in the last frame, if
+    /// the row shows.
+    fn row(window: &mut Window, at: usize, cx: &mut App) -> Option<Pixels> {
+        for _ in 0..3 {
+            window.render_frame(cx);
+        }
+        window
+            .try_find(("tree-name", at))
+            .map(|found| found.bounds().left())
+    }
+
+    /// Where the query is marked in the name in row `at` of the tree, from left to right.
+    fn marks(window: &mut Window, at: usize) -> Vec<Bounds<Pixels>> {
+        window
+            .within(("tree-name", at))
+            .elements()
+            .into_iter()
+            .map(|found| found.bounds())
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    #[cfg(unix)]
+    fn dependencies_with_a_newer_version_are_picked_to_be_updated_together(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (window, page, state, home) = open(cx);
+        cx.run_until_parked();
+
+        // Nothing is picked; what has no newer version, or no version locked, cannot be.
+        assert_eq!(picked(&page, cx), Vec::<String>::new());
+        assert_eq!(button(window, cx), None);
+        window
+            .update(cx, |_, window, _| {
+                assert!(window.try_find("pick/pathdep").is_none());
+                assert!(window.try_find("pick/old").is_none());
+                assert!(window.try_find("pick/tool").is_none());
+                assert_eq!(window.find("pick/anyhow").checked(), Some(false));
+                assert_eq!(window.find("pick-outdated").checked(), Some(false));
+                // What the header says of the project is said once each.
+                for said in [
+                    "project-edition",
+                    "project-rust-version",
+                    "project-license",
+                    "project-toolchain",
+                ] {
+                    assert!(window.try_find(said).is_some(), "{said}");
+                }
+                assert!(window.try_find("project-workspace").is_none());
+                // Each tab says what it shows, in words and not only by an icon.
+                for at in [0usize, 1] {
+                    let tab = window.find(at).bounds();
+                    // (An icon on its own makes one 28px wide.)
+                    assert!(tab.size.width >= px(44.), "tab {at} is {tab:?}");
+                }
+                // The newest version there is shows where the requirement does not admit it, and
+                // only there.
+                assert!(window.try_find("latest/serde").is_some());
+                assert!(window.try_find("latest/anyhow").is_none());
+            })
+            .unwrap();
+
+        // Picking one makes a button of it; the head of the column picks the rest.
+        click(window, cx, "pick/serde");
+        assert_eq!(picked(&page, cx), ["serde"]);
+        assert_eq!(button(window, cx), Some("更新所选（1）".into()));
+        click(window, cx, "pick-outdated");
+        assert_eq!(picked(&page, cx), ["anyhow", "serde"]);
+        assert_eq!(button(window, cx), Some("更新所选（2）".into()));
+        // Once they all are, the head unpicks them.
+        click(window, cx, "pick-outdated");
+        assert_eq!(picked(&page, cx), Vec::<String>::new());
+
+        // The button brings up to date the dependencies picked, in the order of the list.
+        click(window, cx, "pick-outdated");
+        click(window, cx, "update-picked");
+        assert_eq!(
+            cx.update(|cx| {
+                state
+                    .read(cx)
+                    .job()
+                    .map(|job| (job.title(), job.target().map(str::to_string)))
+            }),
+            Some(("正在更新依赖（1/2）".into(), Some("anyhow".into())))
+        );
+
+        std::fs::remove_dir_all(&home).expect("to remove the fake toolchain");
+    }
+
+    #[gpui_kit::test]
+    #[cfg(unix)]
+    fn updating_one_dependency_by_its_button_runs_cargo_update_for_it(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _page, state, home) = open(cx);
+        cx.run_until_parked();
+
+        click(window, cx, "update/serde");
+
+        assert_eq!(
+            cx.update(|cx| {
+                state.read(cx).job().map(|job| {
+                    (
+                        job.title(),
+                        job.target().map(str::to_string),
+                        job.command().args.clone(),
+                    )
+                })
+            }),
+            Some((
+                "正在更新 serde 1.0.200 → 1.0.229".into(),
+                Some("serde".into()),
+                vec!["update".to_string(), "-p".to_string(), "serde".to_string()]
+            ))
+        );
+
+        std::fs::remove_dir_all(&home).expect("to remove the fake toolchain");
+    }
+
+    #[gpui_kit::test]
+    #[cfg(unix)]
+    fn the_columns_fit_the_page_without_scrolling_sideways(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _page, _state, home) = open(cx);
+        cx.run_until_parked();
+
+        window
+            .update(cx, |_, window, cx| {
+                for _ in 0..3 {
+                    window.render_frame(cx);
+                }
+                let table = window.find("table").bounds();
+                assert_eq!(table.size.width, px(PAGE_WIDTH));
+                // The last column's buttons end inside the border the table draws.
+                let last = window.find("update/serde").bounds();
+                assert!(last.right() <= table.right() - px(8.));
+                assert!(last.left() > table.right() - px(ACTIONS_WIDTH));
+            })
+            .unwrap();
+
+        std::fs::remove_dir_all(&home).expect("to remove the fake toolchain");
+    }
+
+    /// A tree of `rows` packages, all but the first hanging right under the project.
+    fn long_tree(rows: usize) -> crate::core::project::Tree {
+        crate::core::project::Tree {
+            entries: (0..rows)
+                .map(|at| crate::core::project::tree::Entry {
+                    depth: usize::from(at > 0),
+                    name: if at == 0 {
+                        "app".into()
+                    } else {
+                        format!("package-{at:03}")
+                    },
+                    version: "1.0.0".into(),
+                    detail: None,
+                    repeated: false,
+                })
+                .collect(),
+            packages: rows,
+            with_dev: true,
+        }
+    }
+
+    /// Where what is found by `id` was laid out, once the page has settled.
+    fn settled(
+        window: AnyWindowHandle,
+        cx: &mut TestAppContext,
+        id: &'static str,
+    ) -> Bounds<Pixels> {
+        window
+            .update(cx, |_, window, cx| {
+                for _ in 0..6 {
+                    window.render_frame(cx);
+                }
+                window.find(id).bounds()
+            })
+            .unwrap()
+    }
+
+    #[gpui_kit::test]
+    #[cfg(unix)]
+    fn the_count_stays_at_the_bottom_however_long_the_list(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, page, state, home) = open(cx);
+        // Both lists are far longer than the page is tall.
+        state.update(cx, |state, cx| {
+            let open = state.project.as_mut().expect("an open project");
+            open.tree = Some(Loadable::Loaded(long_tree(200)));
+            open.tree_with_dev = true;
+            let Loadable::Loaded(info) = &mut open.info else {
+                unreachable!()
+            };
+            info.project.as_mut().unwrap().dependencies = (0..200)
+                .map(|at| Dependency {
+                    name: format!("dep-{at:03}"),
+                    requirement: "^1".into(),
+                    kinds: vec![crate::core::project::Kind::Normal],
+                    origin: Origin::CratesIo,
+                    members: vec!["app".into()],
+                    locked: Some("1.0.0".into()),
+                })
+                .collect();
+            cx.notify();
+        });
+
+        // The tree: as it opens, with every row open, and with all but the project closed.
+        page.update(cx, |page, cx| page.show(Tab::Tree, cx));
+        cx.run_until_parked();
+        let count = settled(window, cx, "project-tree-count");
+        assert_eq!(
+            count.bottom(),
+            px(640.),
+            "the count ends at the bottom of the window"
+        );
+        for button in ["tree-expand-all", "tree-collapse-all"] {
+            click(window, cx, button);
+            assert_eq!(settled(window, cx, "project-tree-count"), count, "{button}");
+        }
+        window
+            .update(cx, |_, window, _| {
+                // What does not fit is left to scrolling: no row starts under the count.
+                for at in 0..200usize {
+                    if let Some(row) = window.try_find(("tree-row", at)) {
+                        assert!(row.bounds().top() < count.top(), "row {at}");
+                    }
+                }
+            })
+            .unwrap();
+
+        // The table of the dependencies likewise.
+        page.update(cx, |page, cx| page.show(Tab::Dependencies, cx));
+        cx.run_until_parked();
+        let count = settled(window, cx, "project-dependency-count");
+        assert_eq!(count.bottom(), px(640.));
+        let table = window
+            .update(cx, |_, window, _| window.find("table").bounds())
+            .unwrap();
+        assert_eq!(table.bottom(), count.top());
+
+        std::fs::remove_dir_all(&home).expect("to remove the fake toolchain");
+    }
+
+    #[gpui_kit::test]
+    #[cfg(unix)]
+    fn the_tree_shows_each_package_under_whoever_depends_on_it(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, page, state, home) = open(cx);
+        // The tree was read before the page looked at it, so no command is run for it.
+        state.update(cx, |state, cx| {
+            let open = state.project.as_mut().expect("an open project");
+            open.tree = Some(Loadable::Loaded(dependency_tree()));
+            open.tree_with_dev = true;
+            cx.notify();
+        });
+        page.update(cx, |page, cx| page.show(Tab::Tree, cx));
+        cx.run_until_parked();
+
+        // The project and what it depends on directly are open; what hangs under those is not.
+        let shown = |window: AnyWindowHandle, cx: &mut TestAppContext| -> Vec<usize> {
+            window
+                .update(cx, |_, window, cx| {
+                    (0..10)
+                        .filter(|at| row(window, *at, cx).is_some())
+                        .collect()
+                })
+                .unwrap()
+        };
+        assert_eq!(shown(window, cx), [0, 1, 2, 3, 4, 5, 9]);
+        window
+            .update(cx, |_, window, cx| {
+                // Each level hangs in further than the one above.
+                hangs(row(window, 1, cx), row(window, 0, cx));
+                hangs(row(window, 4, cx), row(window, 3, cx));
+                hangs(row(window, 9, cx), row(window, 0, cx));
+                // Nothing shows a package that is not shown.
+                assert!(window.try_find(("tree-repeat", 8usize)).is_none());
+            })
+            .unwrap();
+
+        // A row opens under a click: what hangs under it shows, closed as it was.
+        click(window, cx, ("tree-row", 5usize));
+        assert_eq!(shown(window, cx), [0, 1, 2, 3, 4, 5, 6, 7, 9]);
+        click(window, cx, ("tree-row", 7usize));
+        assert_eq!(shown(window, cx), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        window
+            .update(cx, |_, window, _| {
+                // What `cargo tree` showed above says so.
+                assert!(window.find(("tree-repeat", 8usize)).visible());
+            })
+            .unwrap();
+        click(window, cx, ("tree-row", 3usize));
+        assert_eq!(shown(window, cx), [0, 1, 2, 3, 9]);
+        // … and opened again, what was open under it is open still.
+        click(window, cx, ("tree-row", 3usize));
+        assert_eq!(shown(window, cx), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+        // Every row opens, and every row but the project closes.
+        click(window, cx, "tree-expand-all");
+        assert_eq!(shown(window, cx), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        click(window, cx, "tree-collapse-all");
+        assert_eq!(shown(window, cx), [0]);
+        click(window, cx, "tree-expand-all");
+
+        // A filter leaves a package out together with the way down to it, which stays open.
+        // The input says nothing on its own of a value set for it, so the tree is told.
+        let type_filter = |window: AnyWindowHandle, cx: &mut TestAppContext, text: &'static str| {
+            window
+                .update(cx, |_, window, cx| {
+                    page.update(cx, |page, cx| {
+                        page.filter
+                            .update(cx, |filter, cx| filter.set_value(text, window, cx));
+                        page.sync_tree(cx);
+                        cx.notify();
+                    });
+                })
+                .unwrap();
+        };
+        type_filter(window, cx, "PROC-MACRO2");
+        assert_eq!(shown(window, cx), [0, 1, 2, 3, 4, 5]);
+        window
+            .update(cx, |_, window, cx| {
+                // app, serde, serde_derive, and under it proc-macro2, quote and proc-macro2 again.
+                hangs(row(window, 5, cx), row(window, 3, cx));
+                hangs(row(window, 5, cx), row(window, 4, cx));
+                assert!(window.find(("tree-repeat", 5usize)).visible());
+                // What was looked for is marked inside the name of each package it named, and in
+                // none of the rows that are only the way down to them.
+                for at in [3usize, 5] {
+                    let (name, found) =
+                        (window.find(("tree-name", at)).bounds(), marks(window, at));
+                    assert_eq!(found.len(), 1, "row {at}");
+                    assert!(name.left() <= found[0].left() && found[0].right() <= name.right());
+                }
+                for at in [0, 1, 2, 4] {
+                    assert!(marks(window, at).is_empty(), "row {at}");
+                }
+            })
+            .unwrap();
+
+        // Each time it is in a name it is marked, in a row inside the name, and the name stays
+        // one row of the tree.
+        type_filter(window, cx, "E");
+        assert_eq!(shown(window, cx), [0, 1, 2, 3, 4, 5]);
+        window
+            .update(cx, |_, window, cx| {
+                // app, pathdep, serde, serde_core, serde_derive, quote: in each, as many times
+                // as the letter is in it.
+                for (at, times) in [(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 1)] {
+                    let name = window.find(("tree-name", at)).bounds();
+                    let found = marks(window, at);
+                    assert_eq!(found.len(), times, "row {at}");
+                    if let Some((first, last)) = found.first().zip(found.last()) {
+                        assert!(name.left() <= first.left(), "{found:?}");
+                        assert!(last.right() <= name.right(), "{found:?}");
+                    }
+                    for pair in found.windows(2) {
+                        assert!(pair[0].right() <= pair[1].left(), "{found:?}");
+                    }
+                }
+                // What is around the marks hangs where it did, as high as any other row.
+                hangs(row(window, 3, cx), row(window, 2, cx));
+                let height = |at: usize| window.find(("tree-row", at)).bounds().size.height;
+                assert_eq!(height(3), height(0));
+            })
+            .unwrap();
+
+        // Without a filter nothing is marked, and the tree is as it was opened.
+        type_filter(window, cx, "");
+        assert_eq!(shown(window, cx), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        window
+            .update(cx, |_, window, _| {
+                for at in 0..10usize {
+                    assert!(marks(window, at).is_empty(), "row {at}");
+                }
+            })
+            .unwrap();
+
+        std::fs::remove_dir_all(&home).expect("to remove the fake toolchain");
+    }
+
+    #[test]
+    fn each_row_hangs_under_the_last_row_before_it_that_is_less_deep() {
+        let tree = dependency_tree();
+        let parents: Vec<bool> = tree
+            .entries
+            .windows(2)
+            .map(|pair| pair[1].depth == pair[0].depth + 1)
+            .chain([false])
+            .collect();
+        let ids = |rows: &[TreeItem]| {
+            rows.iter()
+                .map(|row| row.id.to_string())
+                .collect::<Vec<_>>()
+        };
+        let none = BTreeSet::new();
+
+        // Open, every row hangs where the tree has it.
+        let all = items(&tree.entries, &parents, &none, true);
+        assert_eq!(all.len(), 1);
+        let root = &all[0];
+        assert!(root.is_expanded());
+        assert_eq!(ids(&root.children), ["1", "2", "3", "9"]);
+        let serde = &root.children[2];
+        assert_eq!(ids(&serde.children), ["4", "5"]);
+        let derive = &serde.children[1];
+        assert_eq!(ids(&derive.children), ["6", "7"]);
+        assert_eq!(ids(&derive.children[1].children), ["8"]);
+        // A row nothing hangs under is never open, whatever is asked of it.
+        assert!(!root.children[0].is_expanded());
+
+        // Closed, every row still hangs where the tree has it: what is open only says what shows.
+        let closed = items(&tree.entries, &parents, &none, false);
+        assert_eq!((closed.len(), closed[0].children.len()), (1, 4));
+        assert!(!closed[0].is_expanded());
+        assert_eq!(ids(&closed[0].children[2].children), ["4", "5"]);
+
+        // Open as far as the project's dependencies, and no further.
+        let some = items(
+            &tree.entries,
+            &parents,
+            &["0".to_string(), "3".to_string(), "6".to_string()]
+                .into_iter()
+                .collect(),
+            false,
+        );
+        let opened: Vec<&str> = [&some[0]]
+            .into_iter()
+            .chain(&some[0].children)
+            .chain(&some[0].children[2].children)
+            .map(|row| {
+                if row.is_expanded() {
+                    row.id.as_ref()
+                } else {
+                    ""
+                }
+            })
+            .filter(|id| !id.is_empty())
+            .collect();
+        assert_eq!(opened, ["0", "3"]);
+
+        // A workspace is a tree of more than one project.
+        let entry = |name: &str, depth: usize| Entry {
+            depth,
+            name: name.into(),
+            version: "1.0.0".into(),
+            detail: None,
+            repeated: false,
+        };
+        let workspace = [entry("a", 0), entry("x", 1), entry("b", 0), entry("y", 1)];
+        let both = items(&workspace, &[true, false, true, false], &none, true);
+        assert_eq!(ids(&both), ["0", "2"]);
+        assert_eq!(ids(&both[0].children), ["1"]);
+        assert_eq!(ids(&both[1].children), ["3"]);
+    }
+
+    fn toolchain(
+        name: &str,
+        rustc: Option<&str>,
+        installed: bool,
+        chosen_by: Option<&str>,
+    ) -> ToolchainUse {
+        ToolchainUse {
+            name: name.into(),
+            channel: name
+                .strip_suffix("-aarch64-apple-darwin")
+                .unwrap_or(name)
+                .to_string(),
+            rustc: rustc.map(str::to_string),
+            chosen_by: chosen_by.map(PathBuf::from),
+            installed,
+            cargo: None,
+        }
+    }
+
+    /// What the header says, as `(where it is, what it says)`.
+    fn said(project: &Project, toolchain: &ToolchainUse) -> Vec<(&'static str, String)> {
+        facts(project, toolchain)
+            .into_iter()
+            .map(|fact| (fact.id, fact.text))
+            .collect()
+    }
+
+    #[test]
+    fn the_header_says_what_the_project_is_built_with() {
+        let home = fake_installation();
+        let Info {
+            project,
+            toolchain: installed,
+        } = match project_state(&home).info {
+            Loadable::Loaded(info) => info,
+            _ => unreachable!(),
+        };
+        let project = project.unwrap();
+        let stable = ToolchainUse {
+            cargo: None,
+            ..installed
+        };
+
+        assert_eq!(
+            said(&project, &stable),
+            [
+                ("project-edition", "edition 2024".to_string()),
+                ("project-rust-version", "rust-version 1.85".to_string()),
+                ("project-license", "MIT".to_string()),
+                ("project-toolchain", "stable · rustc 1.100.0".to_string()),
+            ]
+        );
+        // A toolchain the project names in a file is said to be so.
+        let pinned = toolchain(
+            "1.85.0-aarch64-apple-darwin",
+            Some("1.85.0"),
+            true,
+            Some("/work/app/rust-toolchain.toml"),
+        );
+        assert_eq!(
+            facts(&project, &pinned)
+                .last()
+                .map(|fact| fact.text.as_str()),
+            Some("1.85.0")
+        );
+        assert_eq!(
+            facts(&project, &pinned).last().unwrap().tip.as_deref(),
+            Some("由 rust-toolchain.toml 指定")
+        );
+        // One that is not installed stands out, by the name it was asked for.
+        let missing = toolchain("nightly", None, false, Some("/work/app/rust-toolchain"));
+        let last = facts(&project, &missing).pop().unwrap();
+        assert_eq!(last.text, "nightly 未安装");
+        assert!(last.warning);
+        assert_eq!(
+            last.tip.as_deref(),
+            Some("项目要求的工具链没有安装，用默认工具链的 cargo 读取")
+        );
+        // Without rustup there is no toolchain to speak of.
+        let none = toolchain("", None, false, None);
+        assert_eq!(said(&project, &none).len(), 3);
+
+        // A workspace of its own says how many packages it is one of.
+        let mut workspace = project.clone();
+        workspace.package = None;
+        workspace.members.push(workspace.members[0].clone());
+        assert_eq!(
+            said(&workspace, &stable),
+            [
+                ("project-workspace", "workspace".to_string()),
+                ("project-members", "2 个成员".to_string()),
+                ("project-toolchain", "stable · rustc 1.100.0".to_string()),
+            ]
+        );
+        // A licence has as much room as a tag has.
+        assert_eq!(clip("MIT"), "MIT");
+        let long = "0123456789".repeat(5);
+        assert_eq!(clip(&long).chars().count(), 32);
+        assert!(clip(&long).ends_with('…'));
+    }
+
+    #[test]
+    fn a_path_reads_shortest() {
+        let home = std::env::var("HOME").expect("the tests run in a home");
+        assert_eq!(shown_path(Path::new(&home)), "~");
+        assert_eq!(
+            shown_path(&Path::new(&home).join("w").join("app")),
+            "~/w/app"
+        );
+        assert_eq!(shown_path(Path::new("/elsewhere/app")), "/elsewhere/app");
+        // A directory that only starts like the home directory is not in it.
+        assert_eq!(
+            shown_path(Path::new(&format!("{home}-other/app"))),
+            format!("{home}-other/app")
+        );
+
+        assert_eq!(directory_name(Path::new("/w/app")), "app");
+        assert_eq!(directory_name(Path::new("/w/app/Cargo.toml")), "Cargo.toml");
+        assert_eq!(directory_name(Path::new("/")), "/");
+    }
+
+    #[test]
+    fn what_a_check_found_is_said_in_as_many_lines_as_it_takes() {
+        // What the registries said of the project's dependencies: four were asked, one was passed
+        // over, and one has a newer version its requirement does not admit.
+        let home = fake_installation();
+        let found = match project_state(&home).updates {
+            Some(Loadable::Loaded(found)) => found,
+            _ => unreachable!(),
+        };
+        assert_eq!((found.checked, found.skipped), (4, 1));
+
+        let note = |found: &DependencyUpdates, outdated: usize| {
+            check_notes(found, outdated)
+                .into_iter()
+                .map(|(tone, text)| (tone, text as String))
+                .collect::<Vec<_>>()
+        };
+        let behind = "，1 个有版本要求之外的更新（另有 1 个来自 git 或本地目录，不参与检查）";
+        assert_eq!(
+            note(&found, 2),
+            [(Tone::Muted, format!("上次检查：2 个依赖可以更新{behind}"))]
+        );
+        assert_eq!(
+            note(&found, 0),
+            [(Tone::Muted, format!("上次检查：4 个依赖都已是最新{behind}"))]
+        );
+
+        // What could not be asked is said, with why.
+        let mut refused = found.clone();
+        refused.checked = 0;
+        refused.skipped = 0;
+        refused.found.clear();
+        refused
+            .failed
+            .push(("tool".into(), "registry 要求登录".into()));
+        assert_eq!(
+            note(&refused, 0),
+            [(
+                Tone::Danger,
+                "无法检查：tool（registry 要求登录）".to_string()
+            )]
+        );
+
+        // Nothing from a registry leaves nothing to check.
+        let none = DependencyUpdates {
+            skipped: 3,
+            ..Default::default()
+        };
+        assert_eq!(
+            note(&none, 0),
+            [(
+                Tone::Muted,
+                "没有可以检查的依赖：只有来自 registry 的依赖能查到新版本".to_string(),
+            )]
+        );
+    }
+}

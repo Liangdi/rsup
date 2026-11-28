@@ -1,7 +1,7 @@
 //! Running external commands off the UI thread.
 
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     io::{self, Read},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
@@ -38,6 +38,8 @@ pub struct Invocation {
     pub args: Vec<String>,
     /// The working directory; the process's own when `None`.
     pub directory: Option<PathBuf>,
+    /// What the command is to find in its environment, over what rsup itself has.
+    pub env: Vec<(String, OsString)>,
 }
 
 impl Invocation {
@@ -46,6 +48,7 @@ impl Invocation {
             program: program.into(),
             args: args.iter().map(|arg| (*arg).to_string()).collect(),
             directory: None,
+            env: Vec::new(),
         }
     }
 
@@ -54,19 +57,31 @@ impl Invocation {
         self.directory = Some(directory.into());
         self
     }
+
+    /// Has the command find `name` set to `value` in its environment.
+    pub fn with_env(mut self, name: &str, value: impl Into<OsString>) -> Self {
+        self.env.push((name.to_string(), value.into()));
+        self
+    }
 }
 
 /// Runs `program` with `args` and waits for it to exit.
 ///
 /// Fails only when the program cannot be started or does not finish within [`TIMEOUT`].
 pub fn run(program: &Path, args: &[&str]) -> io::Result<CommandOutput> {
-    let invocation = Invocation::new(program, args);
-    let mut child = spawn(&invocation)?;
+    run_within(&Invocation::new(program, args), TIMEOUT)
+}
+
+/// Runs `invocation`, wherever it says, and waits for it to exit.
+///
+/// Fails only when the program cannot be started or does not finish within `timeout`.
+pub fn run_within(invocation: &Invocation, timeout: Duration) -> io::Result<CommandOutput> {
+    let mut child = spawn(invocation)?;
     // Drain both pipes concurrently so a large output cannot block the child on a full pipe.
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
 
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait()? {
             Some(status) => break status,
@@ -77,7 +92,7 @@ pub fn run(program: &Path, args: &[&str]) -> io::Result<CommandOutput> {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
-                        "{} did not finish within {TIMEOUT:?}",
+                        "{} did not finish within {timeout:?}",
                         invocation.program.display()
                     ),
                 ));
@@ -102,6 +117,7 @@ fn spawn(invocation: &Invocation) -> io::Result<Child> {
     if let Some(directory) = &invocation.directory {
         command.current_dir(directory);
     }
+    command.envs(invocation.env.iter().map(|(name, value)| (name, value)));
     hide_console_window(&mut command);
     command.spawn()
 }
@@ -443,6 +459,25 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_command_given_a_time_limit_ends_once_it_is_past() {
+        let quick = run_within(
+            &Invocation::new("sh", &["-c", "echo done"]),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(quick.stdout.trim(), "done");
+
+        let slow = run_within(
+            &Invocation::new("sh", &["-c", "sleep 30"]),
+            Duration::from_millis(200),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(slow.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_running_command_can_be_killed() {
         let command = start(&Invocation::new("sh", &["-c", "echo started; sleep 30"])).unwrap();
         thread::sleep(Duration::from_millis(100));
@@ -460,6 +495,19 @@ mod tests {
         assert_eq!(
             run_lines(&command).unwrap(),
             std::fs::canonicalize("/").unwrap().display().to_string()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_finds_in_its_environment_what_it_was_given() {
+        let command = Invocation::new("sh", &["-c", "printf \"%s|%s|\" \"$RSUP_PROBE\" \"$PATH\""])
+            .with_env("RSUP_PROBE", "given");
+
+        assert!(run_lines(&command).unwrap().starts_with("given|"));
+        assert!(
+            run_lines(&command).unwrap().contains(":/"),
+            "the rest is still there"
         );
     }
 
