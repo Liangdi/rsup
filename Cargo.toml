@@ -3,6 +3,13 @@ name = "rsup"
 version = "0.1.0"
 edition = "2024"
 build = "build.rs"
+authors = ["Liangdi <wu@liangdi.me>"]
+description = "Rust 环境和全局 crates 管理工具：用原生 GUI 管理 rustup 工具链、cargo install 的全局包与 Cargo 镜像源"
+readme = "README.md"
+repository = "https://github.com/Liangdi/rsup"
+license = "MIT"
+keywords = ["rustup", "cargo", "toolchain", "gui", "gpui"]
+categories = ["development-tools", "gui"]
 
 [dependencies]
 gpui-kit = "0.11.0"
