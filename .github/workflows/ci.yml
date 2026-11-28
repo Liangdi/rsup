@@ -3,9 +3,9 @@ name: CI
 on:
   push:
     branches: [main]
-    tags: [v*]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -61,37 +61,3 @@ jobs:
           name: rsup-${{ matrix.name }}
           path: dist/
           if-no-files-found: error
-
-  release:
-    name: Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: rsup-*
-          merge-multiple: true
-
-      - name: Create the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          NOTES: |
-            rsup 是一个用 Rust 和 GPUI 编写的桌面应用，用来查看和管理本地的 Rust 开发环境：rustup 工具链、`cargo install` 安装的全局包、Cargo 镜像源与 registry token，以及打开的 Cargo 项目（依赖、依赖树和依赖更新）。
-
-            ### 下载
-
-            - `…-macos-arm64.tar.gz`：macOS（Apple Silicon）
-            - `…-windows-x64.zip`：Windows x64
-            - `…-linux-x64.tar.gz`：Linux x64
-
-            ### 首次运行
-
-            三个平台的可执行文件都没有签名。
-
-            - macOS：解压后先执行 `xattr -d com.apple.quarantine rsup`，去掉隔离标记，否则 Gatekeeper 会拦住它。
-            - Windows：如果出现“Windows 已保护你的电脑”，点“更多信息”，再点“仍要运行”。
-            - Windows 和 Linux 的包由 GitHub Actions 构建，还没有在真机上运行过，遇到问题请提 issue。
-        run: gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "$NOTES" rsup-*
