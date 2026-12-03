@@ -11,10 +11,12 @@ mod toolchains;
 mod widgets;
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, Context, Entity, FontWeight, PathPromptOptions,
-    Pixels, Point, Styled, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    AnyElement, App, AppContext as _, Bounds, Context, Decorations, Entity, FontWeight,
+    PathPromptOptions, Pixels, Point, Styled, Subscription, TitlebarOptions, Window, WindowBounds,
+    WindowOptions,
     component::{
-        ActiveTheme, Icon, IconName, Selectable as _, Sizable as _, Theme, ThemeMode, WindowExt,
+        ActiveTheme, Icon, IconName, Selectable as _, Sizable as _, Theme, ThemeMode, TitleBar,
+        WindowExt,
         button::{Button, ButtonVariants as _},
         empty::EmptyContent,
         h_flex,
@@ -47,6 +49,10 @@ use widgets::{ellipsis, registry_tag};
 
 /// How high the terminal opens under the page.
 const TERMINAL_HEIGHT: Pixels = px(280.);
+
+/// The name of the window: what the system shows for it, and what the title bar says where rsup
+/// draws its own.
+const TITLE: &str = "rsup";
 
 /// The pages the sidebar switches between.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,7 +104,7 @@ pub fn open(cx: &mut App) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(centered(cx))),
         titlebar: Some(TitlebarOptions {
-            title: Some("rsup".into()),
+            title: Some(TITLE.into()),
             ..Default::default()
         }),
         ..Default::default()
@@ -588,8 +594,26 @@ fn no_project(cx: &mut Context<Workbench>) -> AnyElement {
     .into_any_element()
 }
 
+/// Whether rsup has to draw the title bar of its window itself.
+///
+/// macOS and Windows always give a window a title bar, and so does Linux wherever the window
+/// manager draws it. The Wayland compositor of GNOME, like every other that leaves the title bar
+/// to the application, draws none: there a window without its own has neither a title nor a way
+/// to be closed.
+fn owns_title_bar(window: &Window) -> bool {
+    matches!(window.window_decorations(), Decorations::Client { .. })
+}
+
+/// The title bar rsup draws where the system draws none.
+fn title_bar() -> impl IntoElement {
+    TitleBar::new().child(
+        // In the middle, where GNOME puts the title of a window.
+        div().w_full().text_center().child(TITLE),
+    )
+}
+
 impl Render for Workbench {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = match self.page {
             Page::Overview => self.overview.clone().into_any_element(),
             Page::Toolchains => self.toolchains.clone().into_any_element(),
@@ -603,37 +627,49 @@ impl Render for Workbench {
         };
 
         let terminal_open = self.terminal.read(cx).is_open();
-        h_flex().size_full().child(self.render_sidebar(cx)).child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .child(self.render_top_bar(cx))
-                .child(
-                    // The page and the terminal share this space; the line between them is dragged.
-                    div().flex_1().min_h_0().child(
-                        v_resizable("workspace")
-                            .child(resizable_panel().child(page))
+        v_flex()
+            .size_full()
+            .when(owns_title_bar(window), |this| this.child(title_bar()))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_sidebar(cx))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.render_top_bar(cx))
                             .child(
-                                // Fixed, so that it opens and stays as high as asked: the page takes what is left.
-                                resizable_panel()
-                                    .size(TERMINAL_HEIGHT)
-                                    .fixed()
-                                    .visible(terminal_open)
-                                    .child(self.terminal.clone()),
-                            ),
+                                // The page and the terminal share this space; the line between
+                                // them is dragged.
+                                div().flex_1().min_h_0().child(
+                                    v_resizable("workspace")
+                                        .child(resizable_panel().child(page))
+                                        .child(
+                                            // Fixed, so that it opens and stays as high as asked:
+                                            // the page takes what is left.
+                                            resizable_panel()
+                                                .size(TERMINAL_HEIGHT)
+                                                .fixed()
+                                                .visible(terminal_open)
+                                                .child(self.terminal.clone()),
+                                        ),
+                                ),
+                            )
+                            .child(self.render_status_bar(cx)),
                     ),
-                )
-                .child(self.render_status_bar(cx)),
-        )
+            )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use gpui_kit::{
-        AnyWindowHandle, App, Bounds, ElementId, Entity, Pixels, Point, TestAppContext, Window,
-        WindowBounds, WindowOptions, point, px, size, test::TestWindowExt,
+        AnyWindowHandle, App, Bounds, Decorations, ElementId, Entity, Pixels, Point,
+        TestAppContext, Tiling, Window, WindowBounds, WindowOptions, component::window_paddings,
+        point, px, size, test::TestWindowExt,
     };
 
     use super::*;
@@ -731,6 +767,71 @@ mod tests {
             })
             .unwrap();
     }
+
+    /// Where the title bar is once a frame is drawn, if rsup drew one.
+    fn drawn_title_bar(window: &mut Window, cx: &mut App) -> Option<Bounds<Pixels>> {
+        window.render_frame(cx);
+        window.try_find("title-bar").map(|found| found.bounds())
+    }
+
+    #[gpui_kit::test]
+    fn the_window_draws_a_title_bar_where_the_system_draws_none(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _workbench) = open(cx, Vec::new());
+        cx.run_until_parked();
+
+        // With a title bar from the system, as on macOS and Windows, rsup draws none over it.
+        window
+            .update(cx, |_, window, cx| {
+                assert!(drawn_title_bar(window, cx).is_none())
+            })
+            .unwrap();
+
+        // GNOME's Wayland compositor draws none, and leaves it to the app.
+        cx.simulate_window_decorations_change(
+            window,
+            Decorations::Client {
+                tiling: Tiling::default(),
+            },
+        );
+        let (bar, top_bar, sidebar, status_bar, bottom) = window
+            .update(cx, |_, window, cx| {
+                (
+                    drawn_title_bar(window, cx).expect("rsup draws its title bar"),
+                    window.find("refresh").bounds(),
+                    window.find(ElementId::Name("0-0".into())).bounds(),
+                    window.find("toggle-terminal").bounds(),
+                    // The bottom of the frame the window shows.
+                    window.viewport_size().height - window_paddings(window).bottom,
+                )
+            })
+            .unwrap();
+        // It is the top of the window, from the sidebar to the far side of the status bar, with
+        // the top bar under it and the status bar still inside the window.
+        assert!(bar.left() < sidebar.left() && bar.right() >= status_bar.right());
+        assert!(bar.bottom() <= sidebar.top() && bar.bottom() <= top_bar.top());
+        assert!(status_bar.bottom() <= bottom);
+
+        // Linux leaves the window's buttons to the app as well: they are in the title bar.
+        #[cfg(target_os = "linux")]
+        window
+            .update(cx, |_, window, _| {
+                for id in ["minimize", "maximize", "close"] {
+                    let button = window.within("window-controls").find(id);
+                    assert!(bar.contains(&button.bounds().center()), "{id}");
+                }
+            })
+            .unwrap();
+
+        // Handed back to the system, it gives way to the system's own.
+        cx.simulate_window_decorations_change(window, Decorations::Server);
+        window
+            .update(cx, |_, window, cx| {
+                assert!(drawn_title_bar(window, cx).is_none())
+            })
+            .unwrap();
+    }
+
     /// The items the sidebar lists, once a frame is drawn, by the names the sidebar gives them:
     /// `0-0`, `0-1` and so on.
     fn sidebar(window: AnyWindowHandle, cx: &mut TestAppContext) -> Vec<String> {
