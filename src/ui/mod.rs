@@ -116,7 +116,7 @@ pub fn open(cx: &mut App) {
         Theme::sync_system_appearance(Some(window), cx);
         cx.new(|cx| Workbench::new(window, cx))
     })
-    .expect("failed to open the rsup window");
+    .detach_and_log_err(cx);
 }
 
 /// Where the main window opens: in the middle of the primary display.
@@ -647,15 +647,18 @@ impl Render for Workbench {
                                 div().flex_1().min_h_0().child(
                                     v_resizable("workspace")
                                         .child(resizable_panel().child(page))
-                                        .child(
-                                            // Fixed, so that it opens and stays as high as asked:
-                                            // the page takes what is left.
-                                            resizable_panel()
-                                                .size(TERMINAL_HEIGHT)
-                                                .fixed()
-                                                .visible(terminal_open)
-                                                .child(self.terminal.clone()),
-                                        ),
+                                        // Fixed, so that it opens and stays as high as asked:
+                                        // the page takes what is left. The panel is only there
+                                        // while the terminal is: a panel that starts hidden comes
+                                        // back at its smallest height, not at the one asked for.
+                                        .when(terminal_open, |this| {
+                                            this.child(
+                                                resizable_panel()
+                                                    .size(TERMINAL_HEIGHT)
+                                                    .fixed()
+                                                    .child(self.terminal.clone()),
+                                            )
+                                        }),
                                 ),
                             )
                             .child(self.render_status_bar(cx)),
@@ -667,9 +670,8 @@ impl Render for Workbench {
 #[cfg(test)]
 mod tests {
     use gpui_kit::{
-        AnyWindowHandle, App, Bounds, Decorations, ElementId, Entity, Pixels, Point,
-        TestAppContext, Tiling, Window, WindowBounds, WindowOptions, component::window_paddings,
-        point, px, size, test::TestWindowExt,
+        AnyWindowHandle, App, Bounds, Decorations, ElementId, Entity, Pixels, TestAppContext,
+        Tiling, Window, component::window_paddings, point, px, size, test::TestWindowExt,
     };
 
     use super::*;
@@ -687,21 +689,8 @@ mod tests {
         cx: &mut TestAppContext,
         state: Entity<RustState>,
     ) -> (AnyWindowHandle, Entity<Workbench>) {
-        cx.update(|cx| {
-            let bounds = Bounds {
-                origin: Point::default(),
-                size: size(px(900.), px(640.)),
-            };
-            let (window, workbench) = gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| cx.new(|cx| Workbench::around(state.clone(), window, cx)),
-            )
-            .expect("to open a window");
-            (window, workbench)
+        test_support::open_window(cx, size(px(900.), px(640.)), |window, cx| {
+            cx.new(|cx| Workbench::around(state.clone(), window, cx))
         })
     }
 
@@ -961,6 +950,11 @@ mod tests {
 pub(crate) mod test_support {
     use std::path::{Path, PathBuf};
 
+    use gpui_kit::{
+        AnyWindowHandle, App, Context, Entity, Pixels, Render, Size, TestAppContext, Window,
+        base::Root,
+    };
+
     use crate::core::env::RustPaths;
     use crate::core::project::{self, Kind, Origin, Package, tree};
     use crate::core::{
@@ -968,6 +962,23 @@ pub(crate) mod test_support {
         Project, Snapshot, Toolchain, ToolchainSet, ToolchainUse,
     };
     use crate::ui::state::{Loadable, ProjectState};
+
+    /// Opens a window of `size` with the content `build` makes, as `gpui_kit::open_window` does
+    /// in the app, but before it returns: the window of the tests is there at once, and so is the
+    /// Base Root the pages draw inside.
+    pub fn open_window<V: Render + 'static>(
+        cx: &mut TestAppContext,
+        size: Size<Pixels>,
+        build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
+    ) -> (AnyWindowHandle, Entity<V>) {
+        let mut content = None;
+        let window = cx.open_window(size, |window: &mut Window, cx: &mut Context<Root>| {
+            let view = build(window, cx);
+            content = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        (window.into(), content.expect("the window ran its builder"))
+    }
 
     /// A directory that plays a Rust installation, a new one every time: the one toolchain it
     /// holds has a `bin/cargo` that keeps whatever it is asked for waiting.

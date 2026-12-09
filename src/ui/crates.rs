@@ -686,14 +686,11 @@ fn source_cell(source: &CrateSource, theme: &Theme) -> AnyElement {
 mod tests {
     use std::path::Path;
 
-    use gpui_kit::{
-        AnyWindowHandle, Bounds, Entity, Point, TestAppContext, WindowBounds, WindowOptions, px,
-        size, test::TestWindowExt,
-    };
+    use gpui_kit::{AnyWindowHandle, Entity, TestAppContext, px, size, test::TestWindowExt};
 
     use super::*;
     use crate::core::CrateUpdate;
-    use crate::ui::test_support::{fake_installation, snapshot_of};
+    use crate::ui::test_support::{fake_installation, open_window, snapshot_of};
 
     /// How wide the page is beside the sidebar in the window as it opens.
     const PAGE_WIDTH: f32 = 904.;
@@ -710,8 +707,8 @@ mod tests {
         std::path::PathBuf,
     ) {
         let home = fake_installation();
-        cx.update(|cx| {
-            let state = cx.new(|_| {
+        let state = cx.update(|cx| {
+            cx.new(|_| {
                 let mut state = RustState::with_log(Vec::new());
                 state.snapshot = Some(snapshot_of(
                     &home,
@@ -737,22 +734,12 @@ mod tests {
                     ..Default::default()
                 }));
                 state
-            });
-            let bounds = Bounds {
-                origin: Point::default(),
-                size: size(px(PAGE_WIDTH), px(640.)),
-            };
-            let (window, page) = gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| cx.new(|cx| CratesPage::new(&state, window, cx)),
-            )
-            .expect("to open a window");
-            (window, page, state, home)
-        })
+            })
+        });
+        let (window, page) = open_window(cx, size(px(PAGE_WIDTH), px(640.)), |window, cx| {
+            cx.new(|cx| CratesPage::new(&state, window, cx))
+        });
+        (window, page, state, home)
     }
 
     /// What the page shows when it was last brought up to date.

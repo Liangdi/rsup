@@ -367,32 +367,18 @@ fn end_icon(end: End) -> IconName {
 #[cfg(test)]
 mod tests {
     use gpui_kit::{
-        AnyWindowHandle, Bounds, Pixels, Point, ScrollDelta, TestAppContext, WindowBounds,
-        WindowOptions, point, px, size, test::TestWindowExt,
+        AnyWindowHandle, Bounds, Pixels, ScrollDelta, TestAppContext, point, px, size,
+        test::TestWindowExt,
     };
 
     use super::*;
+    use crate::ui::test_support::open_window;
 
     /// A terminal showing `log`, in a window of its own.
     fn open(cx: &mut TestAppContext, log: Vec<LogLine>) -> (AnyWindowHandle, Entity<TerminalView>) {
-        cx.update(|cx| {
-            let bounds = Bounds {
-                origin: Point::default(),
-                size: size(px(600.), px(300.)),
-            };
-            let (window, terminal) = gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| {
-                    let state = cx.new(|_| RustState::with_log(log));
-                    cx.new(|cx| TerminalView::new(&state, cx))
-                },
-            )
-            .expect("to open a window");
-            (window, terminal)
+        open_window(cx, size(px(600.), px(300.)), |_, cx| {
+            let state = cx.new(|_| RustState::with_log(log));
+            cx.new(|cx| TerminalView::new(&state, cx))
         })
     }
 

@@ -1427,15 +1427,16 @@ mod tests {
     use std::path::PathBuf;
 
     use gpui_kit::{
-        AnyWindowHandle, Bounds, ElementId, Pixels, Point, TestAppContext, WindowBounds,
-        WindowOptions, px, size, test::TestWindowExt,
+        AnyWindowHandle, Bounds, ElementId, Pixels, TestAppContext, px, size, test::TestWindowExt,
     };
 
     use super::*;
     use crate::core::project::Info;
     use crate::ui::{
         state::RustState,
-        test_support::{dependency_tree, fake_installation, project_state, snapshot_of},
+        test_support::{
+            dependency_tree, fake_installation, open_window, project_state, snapshot_of,
+        },
     };
 
     /// How wide the page is beside the sidebar in the window as it opens.
@@ -1452,28 +1453,18 @@ mod tests {
         PathBuf,
     ) {
         let home = fake_installation();
-        cx.update(|cx| {
-            let state = cx.new(|_| {
+        let state = cx.update(|cx| {
+            cx.new(|_| {
                 let mut state = RustState::with_log(Vec::new());
                 state.snapshot = Some(snapshot_of(&home, &[]));
                 state.project = Some(project_state(&home));
                 state
-            });
-            let bounds = Bounds {
-                origin: Point::default(),
-                size: size(px(PAGE_WIDTH), px(640.)),
-            };
-            let (window, page) = gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| cx.new(|cx| ProjectPage::new(&state, window, cx)),
-            )
-            .expect("to open a window");
-            (window, page, state, home)
-        })
+            })
+        });
+        let (window, page) = open_window(cx, size(px(PAGE_WIDTH), px(640.)), |window, cx| {
+            cx.new(|cx| ProjectPage::new(&state, window, cx))
+        });
+        (window, page, state, home)
     }
 
     /// The dependencies picked, by name.

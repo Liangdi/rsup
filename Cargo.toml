@@ -13,7 +13,7 @@ categories = ["development-tools", "gui"]
 exclude = ["assets/screenshots"]
 
 [dependencies]
-gpui-kit = "0.11.0"
+gpui-kit = "0.13.0"
 reqwest = "0.13.5"
 tokio = { version = "1.54.1", features = ["full"] }
 toml = "1.2.3"
@@ -24,7 +24,7 @@ url = "2"
 
 [dev-dependencies]
 # Headless windows for the tests of the views.
-gpui-kit = { version = "0.11.0", features = ["test-support"] }
+gpui-kit = { version = "0.13.0", features = ["test-support"] }
 
 [build-dependencies]
 # The icon of the Windows executable.

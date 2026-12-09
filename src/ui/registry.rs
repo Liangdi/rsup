@@ -700,14 +700,14 @@ impl Render for RegistryPage {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use gpui_kit::{
-        AnyWindowHandle, Bounds, Entity, Point, TestAppContext, WindowBounds, WindowOptions, px,
-        size, test::TestWindowExt,
-    };
+    use gpui_kit::{AnyWindowHandle, Entity, TestAppContext, px, size, test::TestWindowExt};
 
     use super::*;
     use crate::core::{Snapshot, config_toml};
-    use crate::ui::{state::Event, test_support::snapshot_of};
+    use crate::ui::{
+        state::Event,
+        test_support::{open_window, snapshot_of},
+    };
 
     /// A configuration that mirrors crates.io and defines one private registry.
     const CONFIG: &str = "[source.crates-io]\nreplace-with = 'aliyun'\n[source.aliyun]\nregistry = \"sparse+https://mirrors.aliyun.com/crates.io-index/\"\n\n[registries.r404]\nindex = \"sparse+https://git.example.com/index/\"\n";
@@ -764,9 +764,9 @@ mod tests {
         Entity<RustState>,
         Entity<Vec<Event>>,
     ) {
-        cx.update(|cx| {
-            let mut state = RustState::with_log(Vec::new());
-            state.snapshot = Some(read(home));
+        let mut state = RustState::with_log(Vec::new());
+        state.snapshot = Some(read(home));
+        let (state, events) = cx.update(|cx| {
             let state = cx.new(|_| state);
             let events = cx.new(|_| Vec::new());
             cx.subscribe(&state, {
@@ -776,21 +776,12 @@ mod tests {
                 }
             })
             .detach();
-            let bounds = Bounds {
-                origin: Point::default(),
-                size: size(px(900.), px(640.)),
-            };
-            let (window, page) = gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| cx.new(|cx| RegistryPage::new(&state, window, cx)),
-            )
-            .expect("to open a window");
-            (window, page, state, events)
-        })
+            (state, events)
+        });
+        let (window, page) = open_window(cx, size(px(900.), px(640.)), |window, cx| {
+            cx.new(|cx| RegistryPage::new(&state, window, cx))
+        });
+        (window, page, state, events)
     }
 
     fn click(window: AnyWindowHandle, cx: &mut TestAppContext, id: &'static str) {
