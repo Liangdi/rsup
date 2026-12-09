@@ -13,7 +13,7 @@ use gpui_kit::{AsyncApp, Context, EventEmitter, WeakEntity};
 
 use crate::core::{
     self, Cargo, Choice, CrateUpdate, CrateUpdates, Dependency, DependencyUpdate,
-    DependencyUpdates, InstalledCrate, Project, Snapshot, ToolchainDetails, Update,
+    DependencyUpdates, InstalledCrate, Project, Recent, Snapshot, ToolchainDetails, Update,
     project::{self, Tree, updates},
     registry,
     toolchain::CHECK_SUCCESS_CODES,
@@ -233,6 +233,8 @@ pub struct RustState {
     pub log: Vec<LogLine>,
     /// The Cargo project that is open, once one is.
     pub project: Option<ProjectState>,
+    /// The projects opened before, newest first: where closing one leaves the page to go back to.
+    pub recent: Recent,
     /// The project to read once the installation has been: it takes the installation's toolchain.
     opening: Option<PathBuf>,
 }
@@ -252,6 +254,7 @@ impl RustState {
             crate_updates: None,
             log: Vec::new(),
             project: None,
+            recent: Recent::read(std::env::home_dir().as_deref()),
             // A project is found from where rsup was started, but read once the installation is.
             opening: project::at_start(),
         };
@@ -273,6 +276,8 @@ impl RustState {
             crate_updates: None,
             log,
             project: None,
+            // The list of recent projects is kept nowhere here, so a test writes none.
+            recent: Recent::unkept(),
             opening: None,
         }
     }
@@ -482,12 +487,13 @@ impl RustState {
         };
         let crates = crates.clone();
         let config = Self::config_table(snapshot);
+        let credentials = Self::credentials_table(snapshot);
         self.crate_updates = Some(Loadable::Loading);
         cx.notify();
 
         load(
             cx,
-            move || crate_updates::check(&crates, config.as_ref()),
+            move || crate_updates::check(&crates, config.as_ref(), credentials.as_ref()),
             |this, found, cx| {
                 this.crate_updates = Some(match found {
                     Ok(found) => Loadable::Loaded(found),
@@ -598,6 +604,8 @@ impl RustState {
 
     /// Makes the Cargo project in `root` the open one, and reads it in the background.
     pub fn open_project(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        // Opening it again is what brings it back to the front of the list.
+        self.recent.remember(&root);
         self.project = Some(ProjectState {
             root,
             info: Loadable::Loading,
@@ -606,6 +614,19 @@ impl RustState {
             updates: None,
         });
         self.read_project(false, cx);
+    }
+
+    /// Closes the open project, leaving the page as it is before one is opened.
+    ///
+    /// Nothing is done with a command of the project's still running: it would have nowhere to
+    /// report to, so the button that calls this is disabled while one is.
+    pub fn close_project(&mut self, cx: &mut Context<Self>) {
+        if self.project.is_none() || self.job().is_some() {
+            return;
+        }
+        self.project = None;
+        self.opening = None;
+        cx.notify();
     }
 
     /// Reads the open project again in the background: what it depends on, and the versions its
@@ -689,6 +710,7 @@ impl RustState {
             return;
         };
         let global = self.installation_config();
+        let credentials = self.snapshot.as_ref().and_then(Self::credentials_table);
         if let Some(open) = self.project.as_mut() {
             open.updates = Some(Loadable::Loading);
         }
@@ -697,7 +719,7 @@ impl RustState {
             cx,
             move || {
                 let config = project::configuration(&project.root, global.as_ref());
-                updates::check(&project, config.as_ref())
+                updates::check(&project, config.as_ref(), credentials.as_ref())
             },
             |this, found, _| {
                 if let Some(open) = this.project.as_mut() {
@@ -1373,6 +1395,11 @@ impl RustState {
     /// The Cargo configuration as a table, for the parts of it read straight from there.
     fn config_table(snapshot: &Snapshot) -> Option<toml::Table> {
         snapshot.config.as_ref().ok()?.as_ref()?.table()
+    }
+
+    /// The tokens of the registries as a table, for the requests that take one.
+    fn credentials_table(snapshot: &Snapshot) -> Option<toml::Table> {
+        snapshot.credentials.as_ref().ok()?.as_ref()?.table()
     }
 
     /// The installation's own Cargo configuration, as a table.

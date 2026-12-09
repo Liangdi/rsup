@@ -118,15 +118,14 @@ pub struct Project {
     pub workspace_root: PathBuf,
     /// The package whose manifest was opened; `None` when it only defines a workspace.
     pub package: Option<Package>,
-    /// The packages whose dependencies are the project's: the package, or else those a bare
-    /// `cargo build` builds.
+    /// Every package of the workspace, whose dependencies are the project's.
     pub members: Vec<Package>,
     /// What the members depend on directly, by name: one entry for each way a dependency is asked
     /// for.
     pub dependencies: Vec<Dependency>,
     /// The workspace's lock file, once it has one.
     pub lock: Option<LockFile>,
-    /// The oldest rustc every member says it builds with, once each of them says.
+    /// The oldest rustc the members say they build with, of those that say.
     pub msrv: Option<Version>,
 }
 
@@ -151,25 +150,14 @@ impl Project {
         } else {
             None
         };
-        // The manifest at the workspace's root is a package's when there is one: its dependencies
-        // are the project's. A workspace of its own is asked for what a bare `cargo build` builds.
+        // Every package of the workspace is the project's, whatever manifest was opened: the
+        // dependencies of a crate under `crates/` are as much the project's as the root package's.
         let root_manifest = workspace.root.join("Cargo.toml");
-        let at_root = |member: &metadata::Member| member.package.manifest == root_manifest;
-        let package = workspace.packages.iter().find(|member| at_root(member));
-        let members: Vec<metadata::Member> = match package {
-            Some(_) => workspace
-                .packages
-                .iter()
-                .filter(|member| at_root(member))
-                .cloned()
-                .collect(),
-            None => workspace
-                .packages
-                .iter()
-                .filter(|member| workspace.default_members.contains(&member.id))
-                .cloned()
-                .collect(),
-        };
+        let package = workspace
+            .packages
+            .iter()
+            .find(|member| member.package.manifest == root_manifest);
+        let members: Vec<metadata::Member> = workspace.packages.clone();
         Ok(Self {
             package: package.map(|member| member.package.clone()),
             dependencies: merged(&members, lock.as_ref()),
@@ -247,14 +235,13 @@ fn merged(members: &[metadata::Member], lock: Option<&LockFile>) -> Vec<Dependen
     dependencies
 }
 
-/// The oldest rustc every member says it builds with, once each of them says.
+/// The oldest rustc the members say they build with: the lowest of those that say. A member that
+/// says nothing is left out, so that one silent crate does not take the version of them all away.
 fn oldest_supported(members: &[metadata::Member]) -> Option<Version> {
     members
         .iter()
-        .map(|member| member.package.rust_version.as_deref())
-        .map(|rust_version| rust_version.and_then(crate_updates::rust_version))
-        .collect::<Option<Vec<_>>>()?
-        .into_iter()
+        .filter_map(|member| member.package.rust_version.as_deref())
+        .filter_map(crate_updates::rust_version)
         .min()
 }
 
@@ -963,7 +950,7 @@ version = "0.1.0"
     }
 
     #[test]
-    fn a_project_with_a_root_package_is_that_package_and_what_it_depends_on() {
+    fn every_package_of_the_workspace_is_the_project_and_what_they_all_depend_on() {
         let home = scratch("root-package");
         let project = workspace_at(&home, &describe_app(), LOCK);
 
@@ -980,25 +967,29 @@ version = "0.1.0"
             .iter()
             .map(|member| member.name.as_str())
             .collect();
-        assert_eq!(members, ["app"]);
-        // Only what the root package depends on is the project's.
-        let names: Vec<&str> = project
+        assert_eq!(members, ["app", "lib"]);
+        // What a crate under the workspace depends on is the project's too.
+        let mut names: Vec<&str> = project
             .dependencies
             .iter()
             .map(|dependency| dependency.name.as_str())
             .collect();
+        names.sort_unstable();
         assert_eq!(names, ["anyhow", "clap", "pathdep", "serde"]);
         let serde = dependency(&project, "serde");
         assert_eq!(serde.requirement, "^1.0");
         assert_eq!(serde.kinds, [Kind::Normal]);
-        assert_eq!(serde.members, ["app"]);
+        assert_eq!(serde.members, ["app", "lib"]);
         assert_eq!(serde.locked.as_deref(), Some("1.0.219"));
+        // Asking for it in two packages is still one way of asking for it.
         assert_eq!(dependency(&project, "clap").kinds, [Kind::Dev]);
+        assert_eq!(dependency(&project, "clap").members, ["app", "lib"]);
         assert_eq!(dependency(&project, "pathdep").origin, Origin::Path);
         assert_eq!(
             dependency(&project, "pathdep").locked.as_deref(),
             Some("0.1.0")
         );
+        // `lib` says nothing about the rustc it needs, so what `app` says is what is left.
         assert_eq!(project.msrv, Some(Version::parse("1.85.0").unwrap()));
         assert_eq!(
             project.lock.as_ref().map(|lock| lock.path.as_path()),
@@ -1009,7 +1000,21 @@ version = "0.1.0"
     }
 
     #[test]
-    fn a_workspace_of_its_own_is_what_a_build_of_it_builds_and_its_dependencies_are_joined() {
+    fn the_rustc_the_project_needs_is_the_oldest_any_member_says_it_needs() {
+        let home = scratch("msrv-members");
+        let metadata = describe_app().replace(
+            r#""name": "lib", "version": "0.3.1", "edition": "2021","#,
+            r#""name": "lib", "version": "0.3.1", "edition": "2021", "rust_version": "1.75","#,
+        );
+        let project = workspace_at(&home, &metadata, LOCK);
+
+        assert_eq!(project.msrv, Some(Version::parse("1.75.0").unwrap()));
+
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_workspace_of_its_own_has_every_member_and_their_dependencies_joined() {
         let home = scratch("virtual");
         // The manifest at the root is no package's: both members are the project.
         let project = workspace_at(
@@ -1044,8 +1049,9 @@ version = "0.1.0"
             .iter()
             .map(|member| member.name.as_str())
             .collect();
-        assert_eq!(members, ["lib", "side"]);
-        // Both say what rustc they build with, and the older one is what counts.
+        // `other` is a member as well, though a bare build of the workspace leaves it out.
+        assert_eq!(members, ["lib", "side", "other"]);
+        // Two of them say what rustc they build with, and the older one is what counts.
         assert_eq!(project.msrv, Some(Version::parse("1.80.0").unwrap()));
 
         // One dependency asked for the same way is one row, whoever depends on it and however used.

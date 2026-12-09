@@ -4,9 +4,8 @@
 use std::{cmp::Ordering, path::Path};
 
 use semver::{Version, VersionReq};
-use url::Url;
 
-use super::super::crate_updates::{self, Release};
+use super::super::crate_updates::{self, Ask, Release};
 use super::{Cargo, Dependency, Origin, Project, process::Invocation};
 
 /// What a registry said of a dependency when it was last asked.
@@ -130,24 +129,27 @@ fn newest<'a>(releases: impl Iterator<Item = &'a Release>) -> Option<&'a Version
 /// Asks the registries which of a project's dependencies have a newer version.
 ///
 /// Talks to the registries' sparse indexes over HTTP, through the proxy cargo would use, with the
-/// configuration `config` stands for. A dependency that does not come from a registry is passed
-/// over, and one that cannot be asked about is reported. Fails only when no request can be made.
-pub fn check(project: &Project, config: Option<&toml::Table>) -> Result<DependencyUpdates, String> {
+/// token cargo would send: `credentials` is what `credentials.toml` holds, and `config` the
+/// configuration the project is read under. A dependency that does not come from a registry is
+/// passed over, and one that cannot be asked about is reported. Fails only when no request can be
+/// made.
+pub fn check(
+    project: &Project,
+    config: Option<&toml::Table>,
+    credentials: Option<&toml::Table>,
+) -> Result<DependencyUpdates, String> {
     let mut found = DependencyUpdates::default();
     let mut asked = Vec::new();
     for dependency in &project.dependencies {
-        match where_to_ask(dependency, config) {
-            Ok(Some(index)) => asked.push((dependency, index)),
+        match where_to_ask(dependency, config, credentials) {
+            Ok(Some(ask)) => asked.push((dependency, ask)),
             Ok(None) => found.skipped += 1,
             Err(reason) => found.failed.push((dependency.name.clone(), reason)),
         }
     }
     found.checked = asked.len();
     let answers = crate_updates::ask_indexes(
-        &asked
-            .iter()
-            .map(|(_, index)| index.clone())
-            .collect::<Vec<_>>(),
+        &asked.iter().map(|(_, ask)| ask.clone()).collect::<Vec<_>>(),
         config,
     )?;
     for ((dependency, _), answer) in asked.iter().zip(answers) {
@@ -168,19 +170,28 @@ pub fn check(project: &Project, config: Option<&toml::Table>) -> Result<Dependen
     Ok(found)
 }
 
-/// The file in a registry's index that lists the versions of `dependency`; `Ok(None)` when it
-/// does not come from a registry at all.
+/// Where the registry that `dependency` comes from keeps its file for it, and the token cargo would
+/// send there; `Ok(None)` when it does not come from a registry at all.
 fn where_to_ask(
     dependency: &Dependency,
     config: Option<&toml::Table>,
-) -> Result<Option<Url>, String> {
+    credentials: Option<&toml::Table>,
+) -> Result<Option<Ask>, String> {
     match &dependency.origin {
-        Origin::CratesIo => crate_updates::crates_io_index_file(&dependency.name, config).map(Some),
+        Origin::CratesIo => {
+            let index = crate_updates::crates_io_index_file(&dependency.name, config)?;
+            let token = crate_updates::crates_io_token(config, credentials);
+            Ok(Some(Ask { index, token }))
+        }
         Origin::Registry { source } => {
             // `sparse+` and `registry+` say which kind of index it is in front of its address.
             match source.strip_prefix("sparse+") {
                 Some(index) => {
-                    crate_updates::registry_index_file(&dependency.name, index).map(Some)
+                    let file = crate_updates::registry_index_file(&dependency.name, index)?;
+                    // The configuration is what names the registry, and a token is saved for a
+                    // name; one that defines it nowhere has no token to send.
+                    let token = crate_updates::registry_token(index, config, credentials);
+                    Ok(Some(Ask { index: file, token }))
                 }
                 None => Err("它所在的 registry 用的不是稀疏索引（sparse），无法查询".into()),
             }
@@ -224,6 +235,8 @@ pub fn update_all(cargo: &Cargo, root: &Path) -> Invocation {
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+
+    use url::Url;
 
     use super::*;
     use crate::core::{
@@ -464,6 +477,79 @@ source = "sparse+https://git.example.com/cargo/"
             program: PathBuf::from("/toolchain/bin/cargo"),
             rustc: Some(PathBuf::from("/toolchain/bin/rustc")),
         }
+    }
+
+    fn config(text: &str) -> toml::Table {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn a_dependency_of_a_private_registry_is_asked_there_with_the_token_saved_for_it() {
+        let dependency = Dependency {
+            name: "anycms-infer".into(),
+            requirement: "^0.2.1".into(),
+            kinds: vec![Kind::Normal],
+            origin: Origin::Registry {
+                source: "sparse+https://git.example.com/cargo/".into(),
+            },
+            members: vec!["app".into()],
+            locked: Some("0.2.1".into()),
+        };
+        let file = "https://git.example.com/cargo/an/yc/anycms-infer";
+        let written =
+            config("[registries.example]\nindex = \"sparse+https://git.example.com/cargo/\"\n");
+        let credentials = config("[registries.example]\ntoken = \"secret\"\n");
+
+        assert_eq!(
+            where_to_ask(&dependency, Some(&written), Some(&credentials)),
+            Ok(Some(Ask {
+                index: Url::parse(file).unwrap(),
+                token: Some("secret".into()),
+            }))
+        );
+        // Nothing saved for it: the registry is asked anonymously, and says so if it wants one.
+        assert_eq!(
+            where_to_ask(&dependency, Some(&written), None),
+            Ok(Some(Ask {
+                index: Url::parse(file).unwrap(),
+                token: None,
+            }))
+        );
+        // A configuration that names the index nowhere leaves no name to take a token for.
+        assert_eq!(
+            where_to_ask(&dependency, None, Some(&credentials)),
+            Ok(Some(Ask {
+                index: Url::parse(file).unwrap(),
+                token: None,
+            }))
+        );
+    }
+
+    #[test]
+    fn a_dependency_of_crates_io_is_asked_where_crates_io_is_mirrored() {
+        let mut serde = dependency("serde", &["app"]);
+        serde.origin = Origin::CratesIo;
+        let config = config(
+            "[source.crates-io]\nreplace-with = 'example'\n\
+             [source.example]\nregistry = \"sparse+https://mirror.example.com/index/\"\n\
+             [registries.example]\ntoken = \"secret\"\n",
+        );
+
+        assert_eq!(
+            where_to_ask(&serde, Some(&config), None),
+            Ok(Some(Ask {
+                index: Url::parse("https://mirror.example.com/index/se/rd/serde").unwrap(),
+                token: Some("secret".into()),
+            }))
+        );
+        // Without a configuration there is crates.io itself, and no token saved for it.
+        assert_eq!(
+            where_to_ask(&serde, None, None),
+            Ok(Some(Ask {
+                index: Url::parse("https://index.crates.io/se/rd/serde").unwrap(),
+                token: None,
+            }))
+        );
     }
 
     #[test]

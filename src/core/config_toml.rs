@@ -193,6 +193,12 @@ pub fn crates_io_index(table: &toml::Table) -> Option<String> {
     url?.strip_prefix("sparse+").map(str::to_string)
 }
 
+/// The source that stands in for crates.io, by the name `replace-with` gives it; `None` when the
+/// configuration does not put one in its place.
+pub fn crates_io_source(table: &toml::Table) -> Option<String> {
+    replacement(table).map(|(name, _)| name)
+}
+
 /// The registry that `[registries.<name>]` puts at `url`: its name, as `cargo install --registry`
 /// wants it, and the index it wrote down, `sparse+…` or a git address. `None` when the
 /// configuration defines no registry there.
@@ -207,6 +213,42 @@ pub fn registry_at<'a>(table: &'a toml::Table, url: &str) -> Option<(&'a str, &'
             let found = index.split_once('+').map_or(index, |(_, address)| address) == url;
             found.then_some((name.as_str(), index))
         })
+}
+
+/// The name the configuration keeps the index at `url` under, which is what a token is saved for:
+/// `[registries.<name>] index` first, else the `[source.<name>] registry` a `replace-with` points
+/// at. `None` when it keeps the index under neither, so nothing says which token it takes.
+pub fn name_at<'a>(table: &'a toml::Table, url: &str) -> Option<&'a str> {
+    let url = url.trim_end_matches('/');
+    let found = |written: &str| {
+        let written = written
+            .strip_prefix("sparse+")
+            .or_else(|| written.strip_prefix("registry+"))
+            .unwrap_or(written);
+        written.trim_end_matches('/') == url
+    };
+    let named =
+        |index: Option<&'a str>, name: &'a str| index.filter(|index| found(index)).map(|_| name);
+    let registry = table
+        .get("registries")
+        .and_then(Value::as_table)
+        .and_then(|registries| {
+            registries.iter().find_map(|(name, registry)| {
+                let index = registry.get("index").and_then(Value::as_str);
+                named(index, name)
+            })
+        });
+    registry.or_else(|| {
+        table
+            .get("source")
+            .and_then(Value::as_table)
+            .and_then(|sources| {
+                sources.iter().find_map(|(name, source)| {
+                    let index = source.get("registry").and_then(Value::as_str);
+                    named(index, name)
+                })
+            })
+    })
 }
 
 /// The mirror an index URL points at, recognised by its host.

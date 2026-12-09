@@ -130,6 +130,47 @@ pub fn load(cargo_home: &Path) -> io::Result<Option<Credentials>> {
     }))
 }
 
+/// The token cargo would send to `registry` (`None` is crates.io): the one in the environment,
+/// else the one in the token file, else the one the configuration kept before tokens moved out of
+/// it. `None` when nothing is saved for it.
+///
+/// This is what asking a registry over HTTP takes; the interface shows what the files hold, which
+/// is what it can change.
+pub fn credential(
+    registry: Option<&str>,
+    credentials: Option<&toml::Table>,
+    config: Option<&toml::Table>,
+) -> Option<String> {
+    if let Some(token) = environment_token(registry) {
+        return Some(token);
+    }
+    [credentials, config]
+        .into_iter()
+        .flatten()
+        .find_map(|table| {
+            let token = entry(Some(table), registry)?
+                .get("token")
+                .and_then(Value::as_str)?
+                .trim();
+            (!token.is_empty()).then(|| token.to_string())
+        })
+}
+
+/// The token `CARGO_REGISTRIES_<NAME>_TOKEN` holds, `CARGO_REGISTRY_TOKEN` for crates.io, which
+/// cargo puts before the files.
+fn environment_token(registry: Option<&str>) -> Option<String> {
+    let name = match registry {
+        Some(name) => format!(
+            "CARGO_REGISTRIES_{}_TOKEN",
+            name.to_ascii_uppercase().replace('-', "_")
+        ),
+        None => "CARGO_REGISTRY_TOKEN".to_string(),
+    };
+    let token = std::env::var(name).ok()?;
+    let token = token.trim();
+    (!token.is_empty()).then(|| token.to_string())
+}
+
 /// The registries that can be logged in to and what is saved for each: crates.io first, then every
 /// registry either file names, by name.
 pub fn registries(

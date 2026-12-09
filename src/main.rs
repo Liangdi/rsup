@@ -1,8 +1,8 @@
 mod core;
 mod ui;
 
-// The icons of the pages, which the component set does not have.
-gpui_kit::assets::icon_assets!(PageIcons, [KeyRound, ListTree, Package, Trash]);
+// The icons the UI asks for that the component bundle does not carry, `X` among them.
+gpui_kit::assets::icon_assets!(PageIcons, [KeyRound, ListTree, Package, Trash, X]);
 
 /// The icons of the pages: those few, then the component's own.
 struct AppAssets;
@@ -46,5 +46,36 @@ fn show_dock_icon() {
     let data = NSData::with_bytes(include_bytes!("../assets/icon.icns"));
     if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
         unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image)) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{
+        AssetSource as _,
+        assets::{Assets, IconName},
+    };
+
+    /// An icon the bundle does not carry is drawn as nothing at all, so the app brings its own.
+    #[test]
+    fn the_icons_the_bundle_does_not_carry_are_the_app_s_own() {
+        for icon in [
+            IconName::KeyRound,
+            IconName::ListTree,
+            IconName::Package,
+            IconName::Trash,
+            IconName::X,
+        ] {
+            let path = icon.path();
+            assert!(
+                Assets.load(&path).is_err(),
+                "{path} is in the component bundle already, and need not be embedded again"
+            );
+            assert!(
+                AppAssets.load(&path).unwrap().is_some(),
+                "{path} is asked for by the UI but served by nothing"
+            );
+        }
     }
 }

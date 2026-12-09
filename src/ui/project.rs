@@ -174,6 +174,18 @@ impl ProjectPage {
                 .collect();
             self.picked.retain(|name| outdated.contains(name.as_str()));
         }
+        // A dependency picked in a project that is no longer open is not picked in this one, and
+        // closing the project outright leaves nothing picked at all.
+        let known: BTreeSet<&str> = project
+            .map(|project| {
+                project
+                    .dependencies
+                    .iter()
+                    .map(|dependency| dependency.name.as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.picked.retain(|name| known.contains(name.as_str()));
         let name_width = self.table.read(cx).delegate().name_width;
         let delegate = DependenciesDelegate {
             page: cx.entity(),
@@ -333,15 +345,18 @@ impl ProjectPage {
 
 /// The column of the checkboxes that pick dependencies to be brought up to date together.
 const PICK_WIDTH: f32 = 36.;
-const KINDS_WIDTH: f32 = 84.;
-const ORIGIN_WIDTH: f32 = 100.;
-const REQUIREMENT_WIDTH: f32 = 100.;
-const VERSION_WIDTH: f32 = 190.;
-const LATEST_WIDTH: f32 = 90.;
-const ACTIONS_WIDTH: f32 = 120.;
+const KINDS_WIDTH: f32 = 76.;
+/// The packages of the workspace that ask for a dependency, which many of them usually do.
+const MEMBERS_WIDTH: f32 = 96.;
+const ORIGIN_WIDTH: f32 = 90.;
+const REQUIREMENT_WIDTH: f32 = 92.;
+const VERSION_WIDTH: f32 = 168.;
+const LATEST_WIDTH: f32 = 82.;
+const ACTIONS_WIDTH: f32 = 106.;
 /// Everything but the 名称 column, which takes the rest of the table.
 const FIXED_WIDTHS: f32 = PICK_WIDTH
     + KINDS_WIDTH
+    + MEMBERS_WIDTH
     + ORIGIN_WIDTH
     + REQUIREMENT_WIDTH
     + VERSION_WIDTH
@@ -620,14 +635,14 @@ fn clip(license: &str) -> String {
 }
 
 /// The name of the directory a path ends in.
-fn directory_name(path: &Path) -> String {
+pub(crate) fn directory_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
 }
 
 /// The path as it reads shortest: the home directory as `~`.
-fn shown_path(path: &Path) -> String {
+pub(crate) fn shown_path(path: &Path) -> String {
     let text = path.display().to_string();
     std::env::var("HOME")
         .ok()
@@ -727,7 +742,7 @@ impl ProjectPage {
                     .text_color(theme.muted_foreground)
                     .child(format!("直接依赖 {total} 个"))
                     .when(members > 1, |this| {
-                        this.child(format!("来自 {members} 个包"))
+                        this.child(format!("工作区 {members} 个包"))
                     })
                     .child(match &project.lock {
                         Some(lock) => format!("Cargo.lock 共 {} 个包", lock.len()),
@@ -1145,7 +1160,7 @@ impl DependenciesDelegate {
 
 impl TableDelegate for DependenciesDelegate {
     fn columns_count(&self, _: &App) -> usize {
-        8
+        9
     }
 
     fn rows_count(&self, _: &App) -> usize {
@@ -1158,11 +1173,12 @@ impl TableDelegate for DependenciesDelegate {
                 .width(px(PICK_WIDTH))
                 .selectable(false),
             1 => Column::new("name", "名称").width(px(self.name_width.max(MIN_NAME_WIDTH))),
-            2 => Column::new("kinds", "用途").width(px(KINDS_WIDTH)),
-            3 => Column::new("origin", "来源").width(px(ORIGIN_WIDTH)),
-            4 => Column::new("requirement", "版本要求").width(px(REQUIREMENT_WIDTH)),
-            5 => Column::new("version", "版本").width(px(VERSION_WIDTH)),
-            6 => Column::new("latest", "最新").width(px(LATEST_WIDTH)),
+            2 => Column::new("members", "来自").width(px(MEMBERS_WIDTH)),
+            3 => Column::new("kinds", "用途").width(px(KINDS_WIDTH)),
+            4 => Column::new("origin", "来源").width(px(ORIGIN_WIDTH)),
+            5 => Column::new("requirement", "版本要求").width(px(REQUIREMENT_WIDTH)),
+            6 => Column::new("version", "版本").width(px(VERSION_WIDTH)),
+            7 => Column::new("latest", "最新").width(px(LATEST_WIDTH)),
             _ => Column::new("actions", "操作").width(px(ACTIONS_WIDTH)),
         }
     }
@@ -1221,7 +1237,23 @@ impl TableDelegate for DependenciesDelegate {
                 .font_weight(FontWeight::MEDIUM)
                 .child(dependency.name.clone())
                 .into_any_element(),
-            2 => ellipsis(
+            2 => {
+                let several = dependency.members.len() > 1;
+                let tip = format!(
+                    "{} 个包都依赖它：{}",
+                    dependency.members.len(),
+                    members_label(&dependency.members)
+                );
+                ellipsis(members_label(&dependency.members))
+                    .id(format!("members/{row_ix}"))
+                    .test_support()
+                    .text_color(theme.muted_foreground)
+                    .when(several, |this| {
+                        this.tooltip(move |_, cx| cx.new(|_| Tooltip::new(tip.clone())).into())
+                    })
+                    .into_any_element()
+            }
+            3 => ellipsis(
                 dependency
                     .kinds
                     .iter()
@@ -1231,13 +1263,13 @@ impl TableDelegate for DependenciesDelegate {
             )
             .text_color(theme.muted_foreground)
             .into_any_element(),
-            3 => origin_cell(&dependency.origin, &dependency.name, theme),
-            4 => ellipsis(dependency.requirement.clone())
+            4 => origin_cell(&dependency.origin, &dependency.name, theme),
+            5 => ellipsis(dependency.requirement.clone())
                 .text_color(theme.muted_foreground)
                 .font_family(theme.mono_font_family.clone())
                 .into_any_element(),
-            5 => version(dependency.locked.as_deref(), row.update.as_deref(), theme),
-            6 => match &row.latest {
+            6 => version(dependency.locked.as_deref(), row.update.as_deref(), theme),
+            7 => match &row.latest {
                 Some(latest) => {
                     let tip = format!(
                         "有版本要求之外的更新：要更新到 {latest}，得先改 Cargo.toml 里的版本要求"
@@ -1299,15 +1331,16 @@ impl TableDelegate for DependenciesDelegate {
                     _ => String::new(),
                 },
                 1 => dependency.name.clone(),
-                2 => dependency
+                2 => members_label(&dependency.members).to_string(),
+                3 => dependency
                     .kinds
                     .iter()
                     .map(|kind| kind.label())
                     .collect::<Vec<_>>()
                     .join("、"),
-                3 => dependency.origin.label(),
-                4 => dependency.requirement.clone(),
-                5 => row.update.as_ref().map_or_else(
+                4 => dependency.origin.label(),
+                5 => dependency.requirement.clone(),
+                6 => row.update.as_ref().map_or_else(
                     || {
                         dependency
                             .locked
@@ -1321,7 +1354,7 @@ impl TableDelegate for DependenciesDelegate {
                         )
                     },
                 ),
-                6 => row.latest.clone().unwrap_or_default(),
+                7 => row.latest.clone().unwrap_or_default(),
                 _ => match &row.update {
                     Some(_) => "更新".to_string(),
                     None => String::new(),
@@ -1395,6 +1428,11 @@ fn version(locked: Option<&str>, update: Option<&str>, theme: &Theme) -> AnyElem
                 .child(update.to_string()),
         )
         .into_any_element()
+}
+
+/// The packages of the workspace that ask for a dependency, as the 来自 column says them.
+fn members_label(members: &[String]) -> SharedString {
+    members.join("、").into()
 }
 
 /// A tag naming where a dependency comes from, in the color of what that is.
@@ -1526,6 +1564,61 @@ mod tests {
             .into_iter()
             .map(|found| found.bounds())
             .collect()
+    }
+
+    #[test]
+    fn a_dependency_says_every_package_of_the_workspace_that_asks_for_it() {
+        assert_eq!(members_label(&[]), "");
+        assert_eq!(members_label(&["app".to_string()]), "app");
+        assert_eq!(
+            members_label(&["app".to_string(), "captions".to_string()]),
+            "app、captions"
+        );
+    }
+
+    #[gpui_kit::test]
+    #[cfg(unix)]
+    fn the_table_says_which_packages_of_the_workspace_ask_for_a_dependency(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (window, page, state, home) = open(cx);
+        state.update(cx, |state, cx| {
+            let open = state.project.as_mut().expect("an open project");
+            let Loadable::Loaded(info) = &mut open.info else {
+                unreachable!()
+            };
+            let project = info.project.as_mut().expect("a project");
+            // A dependency two of the packages ask for, and one only the root package asks for.
+            project.dependencies[0].members = vec!["app".into(), "captions".into()];
+            cx.notify();
+        });
+        page.update(cx, |page, cx| page.sync_rows(cx));
+        let delegated = page.update(cx, |page, cx| {
+            let delegate = page.table.read(cx).delegate();
+            (delegate.cell_label(0, 2, cx), delegate.cell_label(1, 2, cx))
+        });
+        assert_eq!(
+            delegated.0.as_deref(),
+            Some("app、captions"),
+            "both packages are said"
+        );
+        assert_eq!(
+            delegated.1.as_deref(),
+            Some("app"),
+            "the one package is said"
+        );
+        // The column is laid out inside the table, not past its right edge.
+        let (cell, table) = window
+            .update(cx, |_, window, _| {
+                let cell = window.find("members/0").bounds();
+                let table = window.find("table").bounds();
+                (cell, table)
+            })
+            .unwrap();
+        assert!(cell.right() <= table.right(), "{cell:?} is past {table:?}");
+
+        std::fs::remove_dir_all(&home).expect("to remove the fake toolchain");
     }
 
     #[gpui_kit::test]

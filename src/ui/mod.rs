@@ -15,8 +15,8 @@ use gpui_kit::{
     PathPromptOptions, Pixels, Point, Styled, Subscription, TitlebarOptions, Window, WindowBounds,
     WindowOptions,
     component::{
-        ActiveTheme, Icon, IconName, Selectable as _, Sizable as _, Theme, ThemeMode, TitleBar,
-        WindowExt,
+        ActiveTheme, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, Theme,
+        ThemeMode, TitleBar, WindowExt,
         button::{Button, ButtonVariants as _},
         empty::EmptyContent,
         h_flex,
@@ -36,11 +36,15 @@ use gpui_kit::{
     px, size,
 };
 
-use crate::core::RegistrySource;
+use std::path::PathBuf;
+
+use crate::core::{RegistrySource, recent};
 use config::ConfigPage;
 use crates::CratesPage;
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::assets::IconName as CatalogIcon;
 use overview::OverviewPage;
-use project::ProjectPage;
+use project::{ProjectPage, directory_name, shown_path};
 use registry::RegistryPage;
 use state::{DirSize, Event, Loadable, Outcome, RustState, format_elapsed};
 use terminal::TerminalView;
@@ -373,7 +377,11 @@ impl Workbench {
     fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (busy, project_open) = {
             let state = self.state.read(cx);
-            (state.refreshing, state.project.is_some())
+            // A project with a command running is not closed under it.
+            (
+                state.refreshing || state.job().is_some(),
+                state.project.is_some(),
+            )
         };
         let title = self.page.title();
 
@@ -404,6 +412,23 @@ impl Workbench {
                     })
                     .on_click(cx.listener(|this, _, window, cx| this.choose_project(window, cx))),
             )
+            .when(project_open, |this| {
+                this.child(
+                    Button::new("close-project")
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(CatalogIcon::X))
+                        .disabled(busy)
+                        .tooltip(if busy {
+                            "正在更新，先取消"
+                        } else {
+                            "关闭项目"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.update(cx, |state, cx| state.close_project(cx));
+                        })),
+                )
+            })
             .when(self.page == Page::Crates, |this| {
                 this.child(
                     div()
@@ -576,22 +601,88 @@ fn show_failure(window: &mut Window, cx: &mut App, message: &str, output: &[Stri
     });
 }
 
-/// The project's page while no project is open: how to come by one.
-fn no_project(cx: &mut Context<Workbench>) -> AnyElement {
+/// The project's page while no project is open: how to come by one, and which ones came before.
+fn no_project(state: &Entity<RustState>, cx: &mut Context<Workbench>) -> AnyElement {
+    let recent: Vec<PathBuf> = {
+        let state = state.read(cx);
+        // A directory that is gone — a project deleted or on a drive not plugged in — is left out.
+        state
+            .recent
+            .projects
+            .iter()
+            .filter(|root| root.is_dir())
+            .take(recent::KEPT)
+            .cloned()
+            .collect()
+    };
+    let mut content = EmptyContent::new().child(
+        Button::new("choose-project")
+            .primary()
+            .label("选择目录…")
+            .on_click(cx.listener(|this, _, window, cx| this.choose_project(window, cx))),
+    );
+    if !recent.is_empty() {
+        content = content.child(recent_projects(state, &recent, cx));
+    }
     widgets::empty_state(
         gpui_kit::assets::IconName::Package,
         "还没有打开 Cargo 项目",
-        "在 Cargo 项目里启动 rsup 会自动打开它。",
+        "在 Cargo 项目里启动 rsup 会自动打开它，也可以在下面挑一个打开过的。",
     )
-    .content(
-        EmptyContent::new().child(
-            Button::new("choose-project")
-                .primary()
-                .label("选择目录…")
-                .on_click(cx.listener(|this, _, window, cx| this.choose_project(window, cx))),
-        ),
-    )
+    .content(content)
     .into_any_element()
+}
+
+/// The projects opened before, newest first, each one a click away from being open again.
+fn recent_projects(
+    state: &Entity<RustState>,
+    roots: &[PathBuf],
+    cx: &mut Context<Workbench>,
+) -> AnyElement {
+    let theme = cx.theme().clone();
+    v_flex()
+        .w(px(440.))
+        .gap_0p5()
+        .child(
+            div()
+                .px_3()
+                .pb_1()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("最近打开"),
+        )
+        .children(roots.iter().enumerate().map(|(at, root)| {
+            let root = root.clone();
+            let path = root.clone();
+            let state = state.clone();
+            h_flex()
+                .id(("recent-project", at))
+                .test_support()
+                .gap_2()
+                .items_center()
+                .px_3()
+                .py_2()
+                .rounded(theme.radius)
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.muted))
+                .child(Icon::new(CatalogIcon::Package).text_color(theme.muted_foreground))
+                .child(
+                    v_flex()
+                        .gap_0p5()
+                        .min_w_0()
+                        .child(Label::new(directory_name(&root)).text_sm())
+                        .child(
+                            ellipsis(shown_path(&root))
+                                .text_xs()
+                                .text_color(theme.muted_foreground),
+                        ),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    state.update(cx, |state, cx| state.open_project(path.clone(), cx));
+                    this.select(Page::Project, cx);
+                }))
+        }))
+        .into_any_element()
 }
 
 /// Whether rsup has to draw the title bar of its window itself.
@@ -620,7 +711,7 @@ impl Render for Workbench {
             Page::Crates => self.crates.clone().into_any_element(),
             Page::Project => match self.state.read(cx).project {
                 Some(_) => self.project.clone().into_any_element(),
-                None => no_project(cx),
+                None => no_project(&self.state, cx),
             },
             Page::Registry => self.registry.clone().into_any_element(),
             Page::Config => self.config.clone().into_any_element(),
@@ -887,6 +978,54 @@ mod tests {
                 assert!(window.find("check-dependency-updates").visible());
             })
             .unwrap();
+
+        // The project it was just on is one of the recent ones, and is opened again by a click.
+        state.update(cx, |state, cx| {
+            state.recent.projects = vec![home.clone()];
+            cx.notify();
+        });
+        window
+            .update(cx, |_, window, cx| window.click("close-project", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            cx.update(|cx| state.read(cx).project.is_none()),
+            "the project is closed"
+        );
+        window
+            .update(cx, |_, window, cx| {
+                // The first frame draws the page as it now is; the next one lays it out.
+                for _ in 0..3 {
+                    window.render_frame(cx);
+                }
+                assert!(window.find("choose-project").visible());
+                assert!(window.try_find("project-path").is_none());
+                assert!(
+                    window.find(("recent-project", 0usize)).visible(),
+                    "the list of recent projects is offered"
+                );
+            })
+            .unwrap();
+        window
+            .update(cx, |_, window, cx| {
+                window.click(("recent-project", 0usize), cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| state
+                .read(cx)
+                .project
+                .as_ref()
+                .map(|open| open.root.clone())),
+            Some(home.clone()),
+            "clicking one of them opens it"
+        );
+        // Opened again, it is the first of the list, once.
+        assert_eq!(
+            cx.update(|cx| state.read(cx).recent.projects.clone()),
+            std::slice::from_ref(&home)
+        );
     }
 
     #[gpui_kit::test]

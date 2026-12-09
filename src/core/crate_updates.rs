@@ -1,17 +1,17 @@
 //! Which crates installed with `cargo install` have a newer version, by asking their registries.
 
-use std::{cmp::Ordering, path::Path, sync::Arc, time::Duration};
+use std::{cmp::Ordering, collections::HashSet, path::Path, sync::Arc, time::Duration};
 
 use reqwest::{
-    Client, Proxy,
-    header::{ACCEPT, HeaderValue},
+    Client, Proxy, Response,
+    header::{ACCEPT, AUTHORIZATION, HeaderValue},
 };
 use semver::Version;
 use serde_json::Value;
 use tokio::{sync::Semaphore, task::JoinSet};
 use url::Url;
 
-use super::{InstalledCrate, config_toml, crates_meta::CrateSource, process::Invocation};
+use super::{InstalledCrate, config_toml, crates_meta::CrateSource, process::Invocation, registry};
 
 /// The sparse index of crates.io itself, asked about crates.io crates unless the configuration
 /// puts another one in its place.
@@ -56,6 +56,34 @@ pub enum Origin {
     Elsewhere,
 }
 
+/// One request to make: the file of a registry's sparse index that lists a crate's versions, and
+/// the token cargo would send it when it is one that wants a token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ask {
+    pub index: Url,
+    /// `None` when nothing is saved for the registry, so the request goes without.
+    pub token: Option<String>,
+}
+
+/// Where to ask about `krate`, and with which token; `Ok(None)` when it did not come from a
+/// registry, so there is nothing to ask.
+///
+/// A crate that came from crates.io is asked at the index standing in for it, so that the answer
+/// comes from where an update would.
+pub fn ask(
+    krate: &InstalledCrate,
+    config: Option<&toml::Table>,
+    credentials: Option<&toml::Table>,
+) -> Result<Option<Ask>, String> {
+    match origin(krate, config)? {
+        Origin::Registry { index, name } => Ok(Some(Ask {
+            index,
+            token: token_for(name.as_deref(), credentials, config),
+        })),
+        Origin::Elsewhere => Ok(None),
+    }
+}
+
 /// Where `krate` can be asked about, and why it cannot when it cannot.
 ///
 /// A crate that came from crates.io is asked at the index standing in for it, so that the answer
@@ -94,28 +122,27 @@ pub fn origin(krate: &InstalledCrate, config: Option<&toml::Table>) -> Result<Or
 
 /// Asks the registries which of `crates` have a newer version.
 ///
-/// Talks to the registries' sparse indexes over HTTP, through the proxy cargo would use. A crate
-/// that did not come from a registry is passed over, and one that cannot be asked about is
-/// reported. Fails only when no request can be made at all.
+/// Talks to the registries' sparse indexes over HTTP, through the proxy cargo would use, and with
+/// the token cargo would send: `credentials` is what `credentials.toml` holds. A crate that did
+/// not come from a registry is passed over, and one that cannot be asked about is reported. Fails
+/// only when no request can be made at all.
 pub fn check(
     crates: &[InstalledCrate],
     config: Option<&toml::Table>,
+    credentials: Option<&toml::Table>,
 ) -> Result<CrateUpdates, String> {
     let mut found = CrateUpdates::default();
     let mut asked = Vec::new();
     for krate in crates {
-        match origin(krate, config) {
-            Ok(Origin::Registry { index, name: _ }) => asked.push((krate, index)),
-            Ok(Origin::Elsewhere) => found.skipped += 1,
+        match ask(krate, config, credentials) {
+            Ok(Some(ask)) => asked.push((krate, ask)),
+            Ok(None) => found.skipped += 1,
             Err(reason) => found.failed.push((krate.name.clone(), reason)),
         }
     }
     found.checked = asked.len();
     let answers = ask_indexes(
-        &asked
-            .iter()
-            .map(|(_, index)| index.clone())
-            .collect::<Vec<_>>(),
+        &asked.iter().map(|(_, ask)| ask.clone()).collect::<Vec<_>>(),
         config,
     )?;
     for ((krate, _), answer) in asked.iter().zip(answers) {
@@ -142,13 +169,14 @@ pub fn check(
 /// Asks every index for all it lists, at most [`AT_ONCE`] at a time, and answers in the order
 /// asked.
 ///
-/// Talks to the registries' sparse indexes over HTTP, through the proxy cargo would use. Fails only
-/// when no request can be made at all; an index that cannot be asked is reported in its place.
+/// Talks to the registries' sparse indexes over HTTP, through the proxy cargo would use, with the
+/// token of each that wants one. Fails only when no request can be made at all; an index that
+/// cannot be asked is reported in its place.
 pub fn ask_indexes(
-    indexes: &[Url],
+    asks: &[Ask],
     config: Option<&toml::Table>,
 ) -> Result<Vec<Result<Vec<Release>, String>>, String> {
-    if indexes.is_empty() {
+    if asks.is_empty() {
         return Ok(Vec::new());
     }
     let mut builder = Client::builder()
@@ -167,7 +195,7 @@ pub fn ask_indexes(
         .enable_all()
         .build()
         .map_err(|error| format!("无法发起网络请求：{error}"))?;
-    Ok(runtime.block_on(releases(&client, indexes)))
+    Ok(runtime.block_on(releases(&client, asks)))
 }
 
 /// The command that brings `krate` up to `version`.
@@ -239,6 +267,44 @@ pub fn crates_io_index_file(name: &str, config: Option<&toml::Table>) -> Result<
 /// The file in the sparse registry whose address is `index` which lists the versions of `name`.
 pub fn registry_index_file(name: &str, index: &str) -> Result<Url, String> {
     index_file(name, index)
+}
+
+/// The token cargo would send to the registry at `index`, the address of its sparse index: the one
+/// saved for the name the configuration keeps that index under. `None` when nothing says which
+/// name that is, or nothing is saved for it — a registry the configuration does not define cannot
+/// have been logged in to.
+pub fn registry_token(
+    index: &str,
+    config: Option<&toml::Table>,
+    credentials: Option<&toml::Table>,
+) -> Option<String> {
+    let name = config.and_then(|config| config_toml::name_at(config, index))?;
+    registry::credential(Some(name), credentials, config)
+}
+
+/// The token cargo would send to the index standing in for crates.io: the one of the source that
+/// replaces it, else crates.io's own.
+pub fn crates_io_token(
+    config: Option<&toml::Table>,
+    credentials: Option<&toml::Table>,
+) -> Option<String> {
+    config
+        .and_then(config_toml::crates_io_source)
+        .and_then(|name| registry::credential(Some(&name), credentials, config))
+        .or_else(|| registry::credential(None, credentials, config))
+}
+
+/// The token cargo would send to `registry` (`None` is crates.io, which another source may stand
+/// in for and keep the token).
+fn token_for(
+    registry: Option<&str>,
+    credentials: Option<&toml::Table>,
+    config: Option<&toml::Table>,
+) -> Option<String> {
+    registry.map_or_else(
+        || crates_io_token(config, credentials),
+        |name| registry::credential(Some(name), credentials, config),
+    )
 }
 
 fn index_file(name: &str, index: &str) -> Result<Url, String> {
@@ -354,22 +420,28 @@ fn replaces(version: &Version, installed: &Version) -> bool {
                     == (installed.major, installed.minor, installed.patch)))
 }
 
+/// The hosts that answered, once asked without a token, that they want one. Cargo asks once and
+/// remembers, so that a registry that wants a token is not asked twice for every crate; so does
+/// this, by host, and only for the run.
+type Needing = Arc<tokio::sync::Mutex<HashSet<String>>>;
+
 /// Asks every index, at most [`AT_ONCE`] at a time, and answers in the order asked.
-async fn releases(client: &Client, indexes: &[Url]) -> Vec<Result<Vec<Release>, String>> {
+async fn releases(client: &Client, asks: &[Ask]) -> Vec<Result<Vec<Release>, String>> {
     let at_once = Arc::new(Semaphore::new(AT_ONCE));
+    let needing = Needing::default();
     let mut tasks = JoinSet::new();
-    for (position, index) in indexes.iter().enumerate() {
+    for (position, ask) in asks.iter().enumerate() {
         // Waiting for a permit is what holds the queue back; the permit leaves with the request.
         let permit = at_once.clone().acquire_owned().await;
-        let (client, index) = (client.clone(), index.clone());
+        let (client, ask, wanting) = (client.clone(), ask.clone(), needing.clone());
         tasks.spawn(async move {
             let _permit = permit;
-            (position, listed(&client, index).await)
+            (position, listed(&client, &ask, &wanting).await)
         });
     }
 
     let mut answers: Vec<Option<Result<Vec<Release>, String>>> =
-        (0..indexes.len()).map(|_| None).collect();
+        (0..asks.len()).map(|_| None).collect();
     while let Some(answer) = tasks.join_next().await {
         if let Ok((position, answer)) = answer {
             answers[position] = Some(answer);
@@ -381,26 +453,56 @@ async fn releases(client: &Client, indexes: &[Url]) -> Vec<Result<Vec<Release>, 
         .collect()
 }
 
-/// Every version the crate's file at `index` lists.
-async fn listed(client: &Client, index: Url) -> Result<Vec<Release>, String> {
-    // Cargo asks for the one-object-per-line form of the index; a registry may answer in a
-    // denser one to a client that does not.
-    let response = client
-        .get(index)
-        .header(ACCEPT, HeaderValue::from_static("text/json"))
-        .send()
-        .await
-        .map_err(describe)?;
+/// Every version the crate's file at `ask.index` lists.
+///
+/// The first request of a registry goes without the token, as cargo's does, so that a registry
+/// that wants none — a mirror of crates.io — is never handed one; the one that answers `401` is
+/// asked again with it, and remembered for the rest of the run.
+async fn listed(client: &Client, ask: &Ask, needing: &Needing) -> Result<Vec<Release>, String> {
+    let host = ask.index.host_str().unwrap_or_default().to_string();
+    let token = ask.token.as_deref();
+    // A registry that wanted a token earlier in the run is sent it straight away; otherwise the
+    // first request goes without, and the answer says whether one is wanted.
+    let mut sent = token.is_some() && needing.lock().await.contains(&host);
+    let mut response = request(client, &ask.index, if sent { token } else { None }).await?;
+    if matches!(response.status().as_u16(), 401 | 403)
+        && !sent
+        && let Some(token) = token
+    {
+        needing.lock().await.insert(host);
+        sent = true;
+        response = request(client, &ask.index, Some(token)).await?;
+    }
     let status = response.status();
     let index = response.text().await.map_err(describe)?;
     if !status.is_success() {
-        return Err(match status.as_u16() {
-            404 => "registry 里没有这个包".into(),
-            401 | 403 => "registry 要求登录".into(),
+        return Err(match (status.as_u16(), sent) {
+            (404, _) => "registry 里没有这个包".into(),
+            // Without a token of its own there is nothing more to try; with one, the registry
+            // turned it down.
+            (401 | 403, false) => "registry 要求登录，但 Cargo 里没有保存它的 token".into(),
+            (401 | 403, true) => "registry 拒绝了它的 token，可能已失效".into(),
             _ => format!("registry 回复 {status}"),
         });
     }
     Ok(parse_index(&index))
+}
+
+/// One request to `index`, with `token` in `Authorization` when there is one.
+///
+/// Cargo sends the token as it is, with no scheme in front of it; and it asks for the
+/// one-object-per-line form of the index, which a registry may answer in a denser one to a client
+/// that does not.
+async fn request(client: &Client, index: &Url, token: Option<&str>) -> Result<Response, String> {
+    let mut request = client
+        .get(index.clone())
+        .header(ACCEPT, HeaderValue::from_static("text/json"));
+    if let Some(token) = token {
+        let token = HeaderValue::from_str(token)
+            .map_err(|_| "保存的 token 里有无法放进请求头的字符".to_string())?;
+        request = request.header(AUTHORIZATION, token);
+    }
+    request.send().await.map_err(describe)
 }
 
 /// Why a request to a registry came to nothing, leaving out the address it went to: the crate
@@ -620,11 +722,117 @@ not json\n\
             "some+thing",
         ] {
             assert_eq!(
-                origin(&crate_("tool", "1.0.0", source), Some(&config)),
-                Ok(Origin::Elsewhere),
+                ask(&crate_("tool", "1.0.0", source), Some(&config), None),
+                Ok(None),
                 "{source}"
             );
         }
+    }
+
+    /// A configuration naming a registry of its own, which wants a token.
+    const PRIVATE: &str =
+        "[registries.example]\nindex = \"sparse+https://git.example.com/cargo/\"\n";
+
+    #[test]
+    fn a_crate_is_asked_with_the_token_saved_for_the_registry_it_comes_from() {
+        let krate = crate_("tool", "1.2.0", "sparse+https://git.example.com/cargo/");
+        let file = "[registries.example]\ntoken = \"secret\"\n";
+        let asked = |config: Option<&toml::Table>, credentials: Option<&toml::Table>| {
+            ask(&krate, config, credentials).unwrap().unwrap()
+        };
+
+        let private = config(PRIVATE);
+        let saved = config(file);
+        assert_eq!(
+            asked(Some(&private), Some(&saved)),
+            Ask {
+                index: Url::parse("https://git.example.com/cargo/to/ol/tool").unwrap(),
+                token: Some("secret".into()),
+            }
+        );
+        // Nothing saved for it: the request goes without, and the registry is asked anonymously.
+        assert_eq!(
+            asked(Some(&private), None),
+            Ask {
+                index: Url::parse("https://git.example.com/cargo/to/ol/tool").unwrap(),
+                token: None,
+            }
+        );
+        // A token saved where cargo kept them before it had a file of their own counts too.
+        let legacy = config(&format!("{PRIVATE}token = \"old\"\n"));
+        assert_eq!(asked(Some(&legacy), None).token.as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn a_crate_from_crates_io_is_asked_with_the_token_of_the_source_that_replaces_it() {
+        let krate = crate_(
+            "just",
+            "1.59.0",
+            "registry+https://github.com/rust-lang/crates.io-index",
+        );
+        let mirrored = config(MIRRORED);
+        let asked = |credentials: &toml::Table| {
+            ask(&krate, Some(&mirrored), Some(credentials))
+                .unwrap()
+                .unwrap()
+                .token
+        };
+
+        assert_eq!(
+            asked(&config("[registries.aliyun]\ntoken = \"mirror\"\n")),
+            Some("mirror".into())
+        );
+        // Without one for the mirror, crates.io's own is what cargo would send.
+        assert_eq!(
+            asked(&config("[registry]\ntoken = \"crates\"\n")),
+            Some("crates".into())
+        );
+    }
+
+    #[test]
+    fn a_registry_the_configuration_does_not_name_is_asked_without_a_token() {
+        // Nothing says which name a token for that index would be saved under.
+        assert_eq!(
+            registry_token("https://git.example.com/cargo/", None, None),
+            None
+        );
+        assert_eq!(
+            registry_token(
+                "https://git.example.com/cargo/",
+                Some(&config(PRIVATE)),
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            registry_token(
+                "https://git.example.com/cargo/",
+                Some(&config(PRIVATE)),
+                Some(&config("[registries.example]\ntoken = \"secret\"\n"))
+            ),
+            Some("secret".into())
+        );
+        // The name is matched however either side writes the address: with `sparse+` in front, or
+        // a slash at the end.
+        assert_eq!(
+            registry_token(
+                "https://git.example.com/cargo",
+                Some(&config(PRIVATE)),
+                Some(&config("[registries.example]\ntoken = \"secret\"\n"))
+            ),
+            Some("secret".into())
+        );
+        // A registry the configuration only replaces a source with is named there too.
+        let replaced =
+            config("[source.example]\nregistry = \"sparse+https://git.example.com/cargo/\"\n");
+        assert_eq!(
+            registry_token(
+                "https://git.example.com/cargo/",
+                Some(&replaced),
+                Some(&config("[registries.example]\ntoken = \"secret\"\n"))
+            ),
+            Some("secret".into())
+        );
     }
 
     #[test]
@@ -770,7 +978,7 @@ not json\n\
         .unwrap();
         let aliyun = "[source.crates-io]\nreplace-with = 'aliyun'\n[source.aliyun]\nregistry = \"sparse+https://mirrors.aliyun.com/crates.io-index/\"\n";
 
-        let found = check(&crates, Some(&config(aliyun))).unwrap();
+        let found = check(&crates, Some(&config(aliyun)), None).unwrap();
 
         assert_eq!(found.checked, 2);
         assert_eq!(found.skipped, 0);

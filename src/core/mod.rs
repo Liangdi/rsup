@@ -10,6 +10,7 @@ pub mod crates_meta;
 pub mod env;
 pub mod process;
 pub mod project;
+pub mod recent;
 pub mod registry;
 pub mod toolchain;
 
@@ -20,6 +21,7 @@ pub use crate_updates::{CrateUpdate, CrateUpdates};
 pub use crates_meta::{CrateSource, InstalledCrate};
 pub use env::Dir;
 pub use project::{Cargo, Dependency, DependencyUpdate, DependencyUpdates, Project, ToolchainUse};
+pub use recent::Recent;
 pub use registry::{Credentials, Registry, Token};
 pub use toolchain::{Toolchain, ToolchainDetails, ToolchainSet, Update};
 
