@@ -7,6 +7,7 @@ use semver::{Version, VersionReq};
 
 use super::super::crate_updates::{self, Ask, Release};
 use super::{Cargo, Dependency, Origin, Project, process::Invocation};
+use crate::tr;
 
 /// What a registry said of a dependency when it was last asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,7 +85,7 @@ pub fn availability(
     msrv: Option<&Version>,
 ) -> Result<Availability, String> {
     let requirement = VersionReq::parse(requirement)
-        .map_err(|_| format!("版本要求 “{requirement}” 不是合法的语义化版本范围"))?;
+        .map_err(|_| tr!("core.requirement.invalid", requirement = requirement))?;
     let admitted: Vec<&Release> = releases
         .iter()
         .filter(|release| !release.yanked && requirement.matches(&release.version))
@@ -193,7 +194,7 @@ fn where_to_ask(
                     let token = crate_updates::registry_token(index, config, credentials);
                     Ok(Some(Ask { index: file, token }))
                 }
-                None => Err("它所在的 registry 用的不是稀疏索引（sparse），无法查询".into()),
+                None => Err(tr!("core.crates.registry.not_sparse")),
             }
         }
         Origin::Git(_) | Origin::Path => Ok(None),

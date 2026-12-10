@@ -16,6 +16,7 @@ use std::{
     time::Duration,
 };
 
+use crate::tr;
 use semver::Version;
 use toml::Value;
 use url::Url;
@@ -44,11 +45,11 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Self::Normal => "依赖",
-            Self::Build => "构建",
-            Self::Dev => "开发",
+            Self::Normal => tr!("core.kind.normal"),
+            Self::Build => tr!("core.kind.build"),
+            Self::Dev => tr!("core.kind.dev"),
         }
     }
 }
@@ -426,7 +427,7 @@ pub fn describe(root: &Path, snapshot: &Snapshot) -> Info {
     let toolchain = toolchain_of(root, snapshot);
     let project = match &toolchain.cargo {
         Some(cargo) => Project::load(root, cargo),
-        None => Err(snapshot.no_cargo("无法读取项目")),
+        None => Err(snapshot.no_cargo("state.cannot.read_project")),
     };
     Info { project, toolchain }
 }
@@ -466,7 +467,7 @@ fn overlay(base: &mut toml::Table, top: &toml::Table) {
 pub fn failure(stderr: &str) -> String {
     // `--locked` is rsup's choice, and not one to explain away.
     if stderr.contains("because --locked was passed") {
-        return "Cargo.lock 还没有生成，或者和 Cargo.toml 对不上（比如刚改过依赖）。构建一次项目，或在“依赖”里点“全部更新”，cargo 会重新生成它".into();
+        return tr!("project.lock.note");
     }
     let lines: Vec<&str> = stderr
         .lines()
@@ -483,7 +484,7 @@ pub fn failure(stderr: &str) -> String {
     let Some(&summary) = errors.last() else {
         return lines
             .last()
-            .map_or_else(|| "命令没有成功结束".to_string(), |line| line.to_string());
+            .map_or_else(|| tr!("state.failed.unknown"), |line| line.to_string());
     };
     // What went wrong is the diagnostic cargo printed before its summary, or else the cause at
     // the bottom of the chain it lists under it.

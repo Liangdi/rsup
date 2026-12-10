@@ -25,6 +25,7 @@ use super::{
     widgets::{self, Tone, ellipsis},
 };
 use crate::core::{CrateSource, CrateUpdates, InstalledCrate};
+use crate::tr;
 
 pub struct CratesPage {
     state: Entity<RustState>,
@@ -64,14 +65,18 @@ impl CratesPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let title = format!("卸载 {} {}？", krate.name, krate.version);
+        let title = tr!(
+            "crates.uninstall.title",
+            name = krate.name,
+            version = krate.version
+        );
         let description = if krate.bins.is_empty() {
-            format!("cargo uninstall {} 会把它从安装记录中删去。", krate.name)
+            tr!("crates.uninstall.record_only", name = krate.name)
         } else {
-            format!(
-                "cargo uninstall {} 会移除 {}，并把它从安装记录中删去。",
-                krate.name,
-                krate.bins.join("、")
+            tr!(
+                "crates.uninstall.with_bins",
+                name = krate.name,
+                bins = krate.bins.join(&tr!("common.enumeration_separator"))
             )
         };
         let owner = self.state.clone();
@@ -82,9 +87,9 @@ impl CratesPage {
                 .confirm()
                 .title(title.clone())
                 .description(description.clone())
-                .ok_text("卸载")
+                .ok_text(tr!("crates.uninstall.label"))
                 .ok_variant(ButtonVariant::Danger)
-                .cancel_text("取消")
+                .cancel_text(tr!("common.cancel"))
                 .on_ok(move |_, _, cx| {
                     state.update(cx, |state, cx| state.uninstall(&name, cx));
                     true
@@ -279,12 +284,12 @@ impl Render for CratesPage {
                     .border_color(cx.theme().border)
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!("共 {total} 个全局包"))
+                    .child(tr!("crates.total", count = total))
                     .when(filtering || only_outdated, |this| {
                         let shown = match (filtering, only_outdated) {
-                            (true, true) => format!("匹配且可更新的 {matched} 个"),
-                            (true, false) => format!("匹配 {matched} 个"),
-                            _ => format!("可更新的 {matched} 个"),
+                            (true, true) => tr!("crates.shown.matched_outdated", count = matched),
+                            (true, false) => tr!("crates.shown.matched", count = matched),
+                            _ => tr!("crates.shown.outdated", count = matched),
                         };
                         this.child(shown)
                     }),
@@ -312,13 +317,13 @@ fn toolbar(
         Some(Loadable::Loading) => lines.push(widgets::note(
             Spinner::new().xsmall(),
             Tone::Muted,
-            "正在检查更新…",
+            tr!("project.check.loading"),
             cx,
         )),
         Some(Loadable::Failed(message)) => lines.push(widgets::note(
             Icon::new(IconName::CircleAlert).small(),
             Tone::Danger,
-            format!("检查更新失败：{message}"),
+            tr!("project.check.failed", message = message),
             cx,
         )),
         Some(Loadable::Loaded(found)) => lines.extend(check_notes(found, outdated, cx)),
@@ -340,9 +345,9 @@ fn toolbar(
                 .child(
                     Button::new("check-crate-updates")
                         .small()
-                        .label("检查更新")
+                        .label(tr!("project.check.label"))
                         .loading(checking)
-                        .tooltip("向 registry 查询这些包的最新版本")
+                        .tooltip(tr!("project.check.tip"))
                         .on_click({
                             let view = view.clone();
                             move |_, _, cx| view.update(cx, |this, cx| this.check(cx))
@@ -352,9 +357,9 @@ fn toolbar(
                     this.child(
                         Button::new("update-picked")
                             .small()
-                            .label(format!("更新所选（{picked}）"))
+                            .label(tr!("project.picked.update", count = picked))
                             .disabled(busy)
-                            .tooltip("逐个更新勾选的包，中途可以取消；其中一个失败，其余的照常更新")
+                            .tooltip(tr!("crates.picked.tip"))
                             .on_click(cx.listener(|this, _, _, cx| this.update_picked(cx))),
                     )
                 })
@@ -363,11 +368,9 @@ fn toolbar(
                         Button::new("update-crates")
                             .small()
                             .outline()
-                            .label(format!("全部更新（{outdated}）"))
+                            .label(tr!("toolchains.update_all", count = outdated))
                             .disabled(busy)
-                            .tooltip(
-                                "逐个更新有新版本的包，中途可以取消；其中一个失败，其余的照常更新",
-                            )
+                            .tooltip(tr!("crates.update_all.tip"))
                             .on_click(move |_, _, cx| {
                                 view.update(cx, |this, cx| this.update_all(cx))
                             }),
@@ -378,13 +381,13 @@ fn toolbar(
                     h_flex().h(px(24.)).items_center().child(
                         Checkbox::new("only-outdated")
                             .small()
-                            .label("只显示可更新的")
+                            .label(tr!("crates.only_outdated.label"))
                             .checked(only_outdated)
                             .disabled(!checked)
                             .tooltip(if checked {
-                                "只把可以更新到新版本的包留在列表里"
+                                tr!("crates.only_outdated.tip")
                             } else {
-                                "检查更新之后，才知道哪些包可以更新"
+                                tr!("project.only_outdated.unknown")
                             })
                             .on_click(move |only: &bool, _, cx| {
                                 let only = *only;
@@ -406,14 +409,14 @@ fn check_notes(found: &CrateUpdates, outdated: usize, cx: &App) -> Vec<AnyElemen
     let answered = found.checked.saturating_sub(found.failed.len());
     if answered > 0 {
         let text = if outdated == 0 {
-            format!("上次检查：{answered} 个包都已是最新")
+            tr!("crates.checked.all_current", count = answered)
         } else {
-            format!("上次检查：{outdated} 个包可以更新")
+            tr!("crates.checked.outdated", count = outdated)
         };
         // A crate from git or a local directory has no registry to be asked about.
         let text = match found.skipped {
             0 => text,
-            skipped => format!("{text}（另有 {skipped} 个不是从 registry 安装的，不参与检查）"),
+            skipped => format!("{text}{}", tr!("crates.checked.skipped", count = skipped)),
         };
         lines.push(widgets::note(
             Icon::new(IconName::Info).small(),
@@ -425,7 +428,7 @@ fn check_notes(found: &CrateUpdates, outdated: usize, cx: &App) -> Vec<AnyElemen
         lines.push(widgets::note(
             Icon::new(IconName::Info).small(),
             Tone::Muted,
-            "没有可以检查的包：只有从 registry 安装的包能查到新版本",
+            tr!("crates.checked.nothing"),
             cx,
         ));
     }
@@ -433,13 +436,13 @@ fn check_notes(found: &CrateUpdates, outdated: usize, cx: &App) -> Vec<AnyElemen
         let crates = found
             .failed
             .iter()
-            .map(|(name, reason)| format!("{name}（{reason}）"))
+            .map(|(name, reason)| tr!("project.check.reason", name = name, reason = reason))
             .collect::<Vec<_>>()
-            .join("、");
+            .join(&tr!("common.enumeration_separator"));
         lines.push(widgets::note(
             Icon::new(IconName::CircleAlert).small(),
             Tone::Danger,
-            format!("无法检查：{crates}"),
+            tr!("project.checked.failed", names = crates),
             cx,
         ));
     }
@@ -518,11 +521,12 @@ impl TableDelegate for CratesDelegate {
             0 => Column::new("pick", "")
                 .width(px(PICK_WIDTH))
                 .selectable(false),
-            1 => Column::new("name", "名称").width(px(NAME_WIDTH)),
-            2 => Column::new("version", "版本").width(px(VERSION_WIDTH)),
-            3 => Column::new("bins", "可执行文件").width(px(BINS_WIDTH)),
-            4 => Column::new("source", "来源").width(px(self.source_width.max(MIN_SOURCE_WIDTH))),
-            _ => Column::new("actions", "操作").width(px(ACTIONS_WIDTH)),
+            1 => Column::new("name", tr!("project.column.name")).width(px(NAME_WIDTH)),
+            2 => Column::new("version", tr!("project.column.version")).width(px(VERSION_WIDTH)),
+            3 => Column::new("bins", tr!("crates.column.bins")).width(px(BINS_WIDTH)),
+            4 => Column::new("source", tr!("project.column.origin"))
+                .width(px(self.source_width.max(MIN_SOURCE_WIDTH))),
+            _ => Column::new("actions", tr!("project.column.actions")).width(px(ACTIONS_WIDTH)),
         }
     }
 
@@ -549,7 +553,7 @@ impl TableDelegate for CratesDelegate {
             .checked(picked > 0 && picked == shown)
             .indeterminate(picked > 0 && picked < shown)
             .disabled(self.busy || shown == 0)
-            .tooltip("全选或取消全选列表中可以更新的包")
+            .tooltip(tr!("crates.pick.all.tip"))
             .on_click(move |_, _, cx| page.update(cx, |this, cx| this.toggle_every_shown(cx)))
             .into_any_element()
     }
@@ -597,14 +601,14 @@ impl TableDelegate for CratesDelegate {
                     .when_some(latest, |this, latest| {
                         if updating {
                             this.child(Spinner::new().xsmall())
-                                .child(Tag::info().small().child("更新中"))
+                                .child(Tag::info().small().child(tr!("common.updating")))
                         } else {
                             this.child(
                                 Button::new(format!("update/{}", krate.name))
                                     .small()
                                     .outline()
-                                    .label("更新")
-                                    .tooltip(format!("更新到 {latest}"))
+                                    .label(tr!("common.update"))
+                                    .tooltip(tr!("toolchains.update_to", version = latest))
                                     .disabled(busy)
                                     .on_click(move |_, _, cx| {
                                         updater.update(cx, |this, cx| this.update(&name, cx))
@@ -617,7 +621,7 @@ impl TableDelegate for CratesDelegate {
                             .small()
                             .outline()
                             .danger()
-                            .label("卸载")
+                            .label(tr!("crates.uninstall.label"))
                             .disabled(busy)
                             .on_click(move |_, window, cx| {
                                 page.update(cx, |this, cx| {
@@ -636,7 +640,7 @@ impl TableDelegate for CratesDelegate {
         Some(
             match col_ix {
                 0 => match (row.latest.is_some(), self.picked.contains(&krate.name)) {
-                    (true, true) => "已勾选".to_string(),
+                    (true, true) => tr!("project.picked.cell"),
                     _ => String::new(),
                 },
                 1 => krate.name.clone(),
@@ -650,8 +654,13 @@ impl TableDelegate for CratesDelegate {
                     None => krate.source.kind().to_string(),
                 },
                 _ => match &row.latest {
-                    Some(_) => "更新、卸载".to_string(),
-                    None => "卸载".to_string(),
+                    Some(_) => format!(
+                        "{}{}{}",
+                        tr!("common.update"),
+                        tr!("common.enumeration_separator"),
+                        tr!("crates.uninstall.label")
+                    ),
+                    None => tr!("crates.uninstall.label"),
                 },
             }
             .into(),
@@ -669,45 +678,42 @@ impl TableDelegate for CratesDelegate {
             if self.checking {
                 return widgets::empty_state(
                     IconName::RefreshCw,
-                    "正在检查更新",
-                    "稍等片刻，正在向 registry 查询最新版本。",
+                    tr!("project.empty.checking.title"),
+                    tr!("project.empty.checking.body"),
                 );
             }
             if !self.checked {
                 return widgets::empty_state(
                     IconName::RefreshCw,
-                    "还没有检查更新",
-                    "点上面的“检查更新”，看看哪些包可以更新。",
+                    tr!("project.empty.unchecked.title"),
+                    tr!("crates.empty.unchecked.body"),
                 );
             }
             return if self.query.is_empty() {
                 widgets::empty_state(
                     IconName::CircleCheck,
-                    "没有可更新的包",
-                    "上次检查时，安装的包都已是最新版本。",
+                    tr!("crates.empty.current.title"),
+                    tr!("crates.empty.current.body"),
                 )
             } else {
                 widgets::empty_state(
                     IconName::CircleCheck,
-                    "没有可更新的匹配包",
-                    format!(
-                        "名称或可执行文件包含“{}”的全局包里，还没有可以更新的。",
-                        self.query
-                    ),
+                    tr!("crates.empty.matched_outdated.title"),
+                    tr!("crates.empty.matched_outdated.body", query = self.query),
                 )
             };
         }
         if self.query.is_empty() {
             widgets::empty_state(
                 IconName::SquareTerminal,
-                "还没有全局安装的包",
-                "用 cargo install <crate> 安装的命令行工具会显示在这里。",
+                tr!("crates.empty.none.title"),
+                tr!("crates.empty.none.body"),
             )
         } else {
             widgets::empty_state(
                 IconName::Search,
-                "没有匹配的包",
-                format!("没有名称或可执行文件包含“{}”的全局包。", self.query),
+                tr!("crates.empty.matched.title"),
+                tr!("crates.empty.matched.body", query = self.query),
             )
         }
     }
@@ -728,7 +734,7 @@ fn pick_cell(row: &Row, picked: bool, busy: bool, page: &Entity<CratesPage>) -> 
     Checkbox::new(format!("pick/{}", name))
         .checked(picked)
         .disabled(busy)
-        .accessibility_label(format!("选择 {name}"))
+        .accessibility_label(tr!("project.pick.label", name = name))
         .on_click(move |_, _, cx| page.update(cx, |this, cx| this.toggle_pick(&name, cx)))
         .into_any_element()
 }
@@ -993,7 +999,10 @@ mod tests {
                     .job()
                     .map(|job| (job.title(), job.target().map(str::to_string)))
             }),
-            Some(("正在更新全局包 ripgrep（1/2）".into(), Some("ripgrep".into())))
+            Some((
+                "正在更新全局包 ripgrep（1/2）".into(),
+                Some("ripgrep".into())
+            ))
         );
         window
             .update(cx, |_, window, cx| {

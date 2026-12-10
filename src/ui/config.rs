@@ -24,6 +24,7 @@ use super::{
     widgets::{self, code, reveal_button},
 };
 use crate::core::{CargoConfig, Choice, RegistrySource, config_toml};
+use crate::tr;
 
 pub struct ConfigPage {
     state: Entity<RustState>,
@@ -152,11 +153,8 @@ impl ConfigPage {
         let state = self.state.clone();
         widgets::empty_state(
             IconName::FileText,
-            "还没有配置文件",
-            format!(
-                "{} 不存在。Cargo 在这里读取镜像源、代理等用户级设置。",
-                path.display()
-            ),
+            tr!("config.missing.title"),
+            tr!("config.missing.body", path = path.display()),
         )
         .child(
             h_flex()
@@ -165,12 +163,12 @@ impl ConfigPage {
                     Button::new("create-config")
                         .primary()
                         .small()
-                        .label("初始化配置文件")
+                        .label(tr!("config.create"))
                         .on_click(move |_, _, cx| {
                             state.update(cx, |state, cx| state.create_config(cx))
                         }),
                 )
-                .child(mirror_menu(None, "选择镜像源", false, cx)),
+                .child(mirror_menu(None, &tr!("config.choose_mirror"), false, cx)),
         )
         .into_any_element()
     }
@@ -196,19 +194,19 @@ impl ConfigPage {
                     .items_center()
                     .gap_2()
                     .child(Tag::secondary().child(if config.legacy {
-                        "config（旧版文件名）"
+                        tr!("config.file.legacy")
                     } else {
-                        "config.toml"
+                        "config.toml".to_string()
                     }))
                     .child(code(path.clone(), cx))
                     .child(
                         Clipboard::new("copy-config-path")
                             .value(path)
-                            .tooltip("复制路径"),
+                            .tooltip(tr!("common.copy_path")),
                     )
                     .child(reveal_button("reveal-config", &config.path))
                     .child(Separator::vertical().h_4())
-                    .child("镜像源")
+                    .child(tr!("config.mirror.label"))
                     .child(mirror_menu(
                         current,
                         &mirror_label,
@@ -220,16 +218,15 @@ impl ConfigPage {
             )
             .when_some(
                 match &config.registry {
-                    RegistrySource::Invalid(message) => Some(alert(
-                        format!("文件不是合法的 TOML，Cargo 会拒绝读取它：{message}"),
-                        cx,
-                    )),
+                    RegistrySource::Invalid(message) => {
+                        Some(alert(tr!("registry.invalid.toml", message = message), cx))
+                    }
                     _ => None,
                 },
                 |this, alert| this.child(alert),
             )
             .when_some(self.rejected.clone(), |this, message| {
-                this.child(alert(format!("无法保存：{message}"), cx))
+                this.child(alert(tr!("config.save_failed", message = message), cx))
             })
             .child(
                 div()
@@ -244,25 +241,25 @@ impl ConfigPage {
         if !self.editing {
             return Button::new("edit-config")
                 .small()
-                .label("编辑")
+                .label(tr!("config.edit"))
                 .on_click(cx.listener(|this, _, window, cx| this.edit(window, cx)))
                 .into_any_element();
         }
         h_flex()
             .items_center()
             .gap_2()
-            .child(Tag::warning().small().child("编辑中"))
+            .child(Tag::warning().small().child(tr!("config.editing")))
             .child(
                 Button::new("cancel-edit")
                     .small()
-                    .label("取消")
+                    .label(tr!("common.cancel"))
                     .on_click(cx.listener(|this, _, window, cx| this.cancel_edit(window, cx))),
             )
             .child(
                 Button::new("save-config")
                     .small()
                     .primary()
-                    .label("保存")
+                    .label(tr!("common.save"))
                     .disabled(!unsaved)
                     .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
             )

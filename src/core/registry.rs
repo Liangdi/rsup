@@ -11,6 +11,7 @@ use toml::Value;
 use toml_edit::{DocumentMut, Item, Table, TableLike};
 
 use super::config_toml::{self, Written};
+use crate::tr;
 
 /// The crates.io index.
 const CRATES_IO_INDEX: &str = "https://index.crates.io/";
@@ -266,10 +267,10 @@ fn shown(address: &str) -> String {
 pub fn check_token(token: &str) -> Result<(), String> {
     let token = token.trim();
     if token.is_empty() {
-        return Err("请粘贴 token".into());
+        return Err(tr!("core.registry.token.empty"));
     }
     if token.chars().any(char::is_whitespace) {
-        return Err("token 里不能有空格或换行，请检查是否粘贴完整".into());
+        return Err(tr!("core.registry.token.spaces"));
     }
     Ok(())
 }
@@ -279,17 +280,17 @@ pub fn check_token(token: &str) -> Result<(), String> {
 pub fn check_name(name: &str) -> Result<(), String> {
     let name = name.trim();
     if name.is_empty() {
-        return Err("请填写 registry 的名称".into());
+        return Err(tr!("core.registry.name.empty"));
     }
     // Cargo takes that name for crates.io itself, whatever the configuration says.
     if name == "crates-io" {
-        return Err("crates-io 就是 crates.io 自己的名字，请换一个名称".into());
+        return Err(tr!("core.registry.name.crates_io"));
     }
     let plain = name
         .chars()
         .all(|character| character.is_ascii_alphanumeric() || character == '-' || character == '_');
     if !plain {
-        return Err("名称只能包含字母、数字、- 和 _，如 my-company".into());
+        return Err(tr!("core.registry.name.chars"));
     }
     Ok(())
 }
@@ -298,10 +299,10 @@ pub fn check_name(name: &str) -> Result<(), String> {
 pub fn check_index(index: &str) -> Result<(), String> {
     let index = index.trim();
     if index.is_empty() {
-        return Err("请填写 registry 的索引地址".into());
+        return Err(tr!("core.registry.index.empty"));
     }
     if index.chars().any(char::is_whitespace) {
-        return Err("索引地址里不能有空格或换行".into());
+        return Err(tr!("core.registry.index.spaces"));
     }
     Ok(())
 }
@@ -435,7 +436,7 @@ fn registries_table(root: &mut Table) -> io::Result<&mut dyn TableLike> {
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "`registries` 在文件里不是一个表",
+                tr!("core.registry.not_a_table"),
             )
         })
 }

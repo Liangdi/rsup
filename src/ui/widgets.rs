@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use gpui_kit::{
-    AnyElement, App, Div, ElementId, SharedString, Stateful,
+    AnyElement, App, Div, ElementId, Entity, SharedString, Stateful, Window,
     component::{
         ActiveTheme, Icon, IconName, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -11,6 +11,7 @@ use gpui_kit::{
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
         group_box::GroupBox,
         h_flex,
+        input::InputState,
         progress::Progress,
         scroll::{Scrollable, ScrollableElement as _},
         spinner::Spinner,
@@ -23,6 +24,7 @@ use gpui_kit::{
 };
 
 use crate::core::RegistrySource;
+use crate::tr;
 
 /// A tag colored by how the registry source was recognised: a known mirror, a custom one, or a
 /// configuration file that does not parse.
@@ -46,8 +48,8 @@ pub fn page_body() -> Div {
 }
 
 /// A titled block of a page.
-pub fn section(title: &'static str, content: impl IntoElement) -> impl IntoElement {
-    GroupBox::new().title(title).child(content)
+pub fn section(title: impl Into<String>, content: impl IntoElement) -> impl IntoElement {
+    GroupBox::new().title(title.into()).child(content)
 }
 
 /// What a page shows while its data is still being read.
@@ -56,7 +58,7 @@ pub fn loading(cx: &App) -> AnyElement {
         h_flex()
             .gap_2()
             .child(Spinner::new().small())
-            .child("正在读取…"),
+            .child(tr!("common.loading")),
         cx,
     )
 }
@@ -68,13 +70,10 @@ pub const INSTALL_RUSTUP: &str = "curl --proto '=https' --tlsv1.2 -sSf https://s
 /// command that installs it, to copy.
 pub fn install_hint(program: &Path, cx: &App) -> impl IntoElement {
     section(
-        "未检测到 rustup",
+        tr!("widgets.rustup.title"),
         v_flex()
             .gap_3()
-            .child(format!(
-                "没有找到可用的 rustup（查找了 {}）。按下面的命令安装后，点右上角的按钮刷新。",
-                program.display()
-            ))
+            .child(tr!("widgets.rustup.body", path = program.display()))
             .child(
                 h_flex()
                     .items_center()
@@ -83,7 +82,7 @@ pub fn install_hint(program: &Path, cx: &App) -> impl IntoElement {
                     .child(
                         Clipboard::new("copy-install-command")
                             .value(INSTALL_RUSTUP)
-                            .tooltip("复制安装命令"),
+                            .tooltip(tr!("widgets.rustup.copy")),
                     ),
             ),
     )
@@ -91,7 +90,12 @@ pub fn install_hint(program: &Path, cx: &App) -> impl IntoElement {
 
 /// Why a part of the installation could not be read.
 pub fn failure(message: &str) -> AnyElement {
-    empty_state(IconName::TriangleAlert, "读取失败", message.to_string()).into_any_element()
+    empty_state(
+        IconName::TriangleAlert,
+        tr!("common.failed"),
+        message.to_string(),
+    )
+    .into_any_element()
 }
 
 /// How seriously a line under a toolbar is to be taken.
@@ -101,6 +105,21 @@ pub enum Tone {
     Muted,
     /// Something that went wrong.
     Danger,
+}
+
+/// A field made again so that its placeholder is said in the language in use now, with what was
+/// typed in it kept: a placeholder is part of the field, made with it, and cannot be changed.
+pub fn relabel(
+    input: &mut Entity<InputState>,
+    placeholder: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let typed = input.read(cx).value().to_string();
+    *input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+    if !typed.is_empty() {
+        input.update(cx, |input, cx| input.set_value(typed, window, cx));
+    }
 }
 
 /// A line under a toolbar: a small mark, an icon or a spinner, and a text that wraps once it is
@@ -129,8 +148,8 @@ pub fn note(
 /// A page with nothing to show yet: an icon, a title and an explanation, with room for actions.
 pub fn empty_state(
     icon: impl Into<Icon>,
-    title: &'static str,
-    description: impl Into<SharedString>,
+    title: impl Into<String>,
+    description: impl Into<String>,
 ) -> Empty {
     Empty::new().size_full().header(
         EmptyHeader::new()
@@ -139,7 +158,7 @@ pub fn empty_state(
                     .with_variant(EmptyMediaVariant::Icon)
                     .child(Icon::new(icon)),
             )
-            .title(EmptyTitle::new().child(title))
+            .title(EmptyTitle::new().child(title.into()))
             .description(EmptyDescription::new().child(description.into())),
     )
 }
@@ -171,7 +190,7 @@ pub fn reveal_button(id: impl Into<ElementId>, path: &std::path::Path) -> Button
         .ghost()
         .xsmall()
         .icon(Icon::new(IconName::FolderOpen))
-        .tooltip("在文件管理器中显示")
+        .tooltip(tr!("widgets.reveal"))
         .on_click(move |_, _, cx| cx.reveal_path(&path))
 }
 

@@ -14,6 +14,7 @@ pub mod recent;
 pub mod registry;
 pub mod toolchain;
 
+use crate::tr;
 use std::path::{Path, PathBuf};
 
 pub use config_toml::{CargoConfig, Choice, RegistrySource, Written};
@@ -55,7 +56,7 @@ impl Snapshot {
 
         let toolchains = rustup
             .as_ref()
-            .ok_or_else(|| "找不到可用的 rustup".to_string())
+            .ok_or_else(|| tr!("core.rustup.missing"))
             .and_then(|_| load_toolchains(&paths, &rustup_program));
         let host_triple = toolchain_host(&toolchains);
 
@@ -107,20 +108,19 @@ impl Snapshot {
         cargo.is_file().then_some(cargo)
     }
 
-    /// Why there is no cargo to do what `cannot` says, e.g. `无法读取项目`: there is no rustup,
+    /// Why there is no cargo to do what `cannot` names, e.g. `state.cannot.read_project`: there is
+    /// no rustup,
     /// no toolchain is installed, or none that is has a cargo.
     pub fn no_cargo(&self, cannot: &str) -> String {
         if self.rustup.is_none() {
-            return format!(
-                "找不到可用的 rustup，{cannot}。先按“概览”页的命令安装 rustup，再点右上角的按钮刷新"
-            );
+            return tr!("core.no_cargo.rustup", cannot = tr!(cannot));
         }
         let installed =
             matches!(&self.toolchains, Ok(toolchains) if !toolchains.toolchains.is_empty());
         if !installed {
-            return format!("还没有安装 Rust 工具链，{cannot}。先在“工具链”页安装一个");
+            return tr!("core.no_cargo.toolchain", cannot = tr!(cannot));
         }
-        format!("没有找到 cargo：已安装的工具链都不带 cargo，{cannot}")
+        tr!("core.no_cargo.cargo", cannot = tr!(cannot))
     }
 }
 
@@ -128,7 +128,7 @@ impl Snapshot {
 /// installation without one is reported from here instead of being queried.
 fn load_toolchains(paths: &env::RustPaths, rustup_program: &Path) -> Result<ToolchainSet, String> {
     if !paths.rustup_home.path.is_dir() {
-        return Err("RUSTUP_HOME 目录不存在，rustup 尚未初始化".to_string());
+        return Err(tr!("core.rustup_home.missing"));
     }
     toolchain::Rustup {
         program: rustup_program.to_path_buf(),
@@ -228,7 +228,7 @@ mod tests {
         // A machine without rustup is told how to get it, and so is one with rustup but no
         // toolchain, whether rustup says so or cannot be asked.
         assert_eq!(
-            snapshot(None, Err("找不到可用的 rustup".into())).no_cargo("无法读取项目"),
+            snapshot(None, Err("找不到可用的 rustup".into())).no_cargo("state.cannot.read_project"),
             "找不到可用的 rustup，无法读取项目。先按“概览”页的命令安装 rustup，再点右上角的按钮刷新"
         );
         let no_toolchain = "还没有安装 Rust 工具链，无法读取项目。先在“工具链”页安装一个";
@@ -237,7 +237,7 @@ mod tests {
                 Some("rustup 1.29.3 (unknown 2026-11-02)"),
                 Err("RUSTUP_HOME 目录不存在，rustup 尚未初始化".into())
             )
-            .no_cargo("无法读取项目"),
+            .no_cargo("state.cannot.read_project"),
             no_toolchain
         );
         assert_eq!(
@@ -245,7 +245,7 @@ mod tests {
                 Some("rustup 1.29.3 (unknown 2026-11-02)"),
                 Ok(without_toolchains())
             )
-            .no_cargo("无法读取项目"),
+            .no_cargo("state.cannot.read_project"),
             no_toolchain
         );
 
@@ -264,7 +264,7 @@ mod tests {
                 Some("rustup 1.29.3 (unknown 2026-11-02)"),
                 Ok(with_toolchain)
             )
-            .no_cargo("无法更新全局包"),
+            .no_cargo("state.cannot.update_crates"),
             "没有找到 cargo：已安装的工具链都不带 cargo，无法更新全局包"
         );
     }

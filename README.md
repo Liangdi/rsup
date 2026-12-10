@@ -12,7 +12,7 @@
 </p>
 
 > rsup is a lightweight native GUI for the local Rust development environment: toolchains, `cargo install`ed crates, registry mirrors and registry tokens, and the Cargo project it is opened in. It is built with Rust and GPUI.
-> This README, like the app's interface, is in Chinese.
+> This README is in Chinese; the interface itself speaks Chinese and English, and switches in the sidebar.
 
 ## 简介
 
@@ -96,7 +96,19 @@ rsup 是一个用 Rust 和 GPUI（[gpui-kit](https://crates.io/crates/gpui-kit)�
 
 - 安装、更新和卸载时，命令的输出实时显示在窗口底部的终端面板里，可以收起、清空或复制；任务进行中可以取消
 - 深色和浅色主题
+- 界面支持中文和英文，默认中文；侧边栏底部可以切换，选择记在 `~/.rsup/language`，下次启动照旧
 - 状态栏显示默认工具链、当前镜像源和正在进行的任务：任务名、一条进度条、当前阶段和数目（如“编译中 12/25”）、用时，以及最近一行输出
+
+### 多语言
+
+界面上出现的每一句话都是 `locales/` 里的一个词条，`zh-CN.toml` 与 `en.toml` 各一份，编进二进制（`anycms-i18n`），运行时切换不重启。`src/i18n.rs` 记着当前语言，`tr!` 宏取词：
+
+```rust
+Label::new(tr!("nav.overview"));
+Notification::warning(tr!("notice.cancelled", subject = job.subject));
+```
+
+加一种语言：在 `locales/` 放一份同名词条的 TOML，再把它加进 `src/i18n.rs` 的 `LANGUAGES`。测试要求两份文件的 key 和占位符一一对应，漏掉一条会直接失败。
 
 ## 安装
 

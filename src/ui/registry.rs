@@ -27,6 +27,7 @@ use super::{
     widgets::{self, Tone, code, ellipsis, note, page, page_body, reveal_button},
 };
 use crate::core::{Credentials, Registry, RegistrySource, Token, registry};
+use crate::tr;
 
 /// Where the name of a registry sits after its icon.
 const INDENT: Pixels = px(24.);
@@ -56,43 +57,65 @@ pub struct RegistryPage {
 
 impl RegistryPage {
     pub fn new(state: &Entity<RustState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let name = cx.new(|cx| InputState::new(window, cx).placeholder("如 my-company"));
-        let index = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("sparse+https://registry.example.com/index/")
-        });
+        let name =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr!("registry.name.placeholder")));
+        let index =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr!("registry.index.placeholder")));
         let token = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder("粘贴 token")
+                .placeholder(tr!("registry.token.placeholder"))
         });
-        let typed = [name.clone(), index.clone(), token.clone()];
         let mut this = Self {
             state: state.clone(),
             form: None,
-            name: name.clone(),
-            index: index.clone(),
-            token: token.clone(),
+            name,
+            index,
+            token,
             rejected: None,
             subscriptions: Vec::new(),
         };
-        for input in typed {
-            this.subscriptions.push(cx.subscribe_in(
+        this.watch_fields(window, cx);
+        this
+    }
+
+    /// What the three fields of a form say as they are typed: a refused entry is judged again,
+    /// and one that is finished is submitted.
+    fn watch_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for input in [self.name.clone(), self.index.clone(), self.token.clone()] {
+            self.subscriptions.push(cx.subscribe_in(
                 &input,
                 window,
-                |this, _, event: &InputEvent, window, cx| {
-                    match event {
-                        // A refused entry is judged again once it changes.
-                        InputEvent::Change => {
-                            this.rejected = None;
-                            cx.notify();
-                        }
-                        InputEvent::PressEnter { .. } => this.submit(window, cx),
-                        _ => {}
+                |this, _, event: &InputEvent, window, cx| match event {
+                    // A refused entry is judged again once it changes.
+                    InputEvent::Change => {
+                        this.rejected = None;
+                        cx.notify();
                     }
+                    InputEvent::PressEnter { .. } => this.submit(window, cx),
+                    _ => {}
                 },
             ));
         }
-        this
+    }
+
+    /// Says the fields' placeholders in the language the interface speaks now.
+    pub fn relabel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        widgets::relabel(&mut self.name, tr!("registry.name.placeholder"), window, cx);
+        widgets::relabel(
+            &mut self.index,
+            tr!("registry.index.placeholder"),
+            window,
+            cx,
+        );
+        widgets::relabel(
+            &mut self.token,
+            tr!("registry.token.placeholder"),
+            window,
+            cx,
+        );
+        // The fields are new, so what they say is listened for on the new ones.
+        self.watch_fields(window, cx);
     }
 
     fn typed(&self, input: &Entity<InputState>, cx: &App) -> String {
@@ -170,12 +193,12 @@ impl RegistryPage {
     ) {
         let what = registry.clone().unwrap_or_else(|| "crates.io".to_string());
         let description = if registry.is_none() {
-            format!(
-                "只删除本机保存的 token，不会在 crates.io 上吊销它。要吊销，请到 {}。",
-                registry::CRATES_IO_TOKENS
+            tr!(
+                "registry.remove_token.crates_io",
+                url = registry::CRATES_IO_TOKENS
             )
         } else {
-            format!("只删除本机保存的 token，不会在 {what} 上吊销它。")
+            tr!("registry.remove_token.other", registry = what)
         };
         let state = self.state.clone();
         window.open_alert_dialog(cx, move |alert, _, _| {
@@ -183,11 +206,11 @@ impl RegistryPage {
             let registry = registry.clone();
             alert
                 .confirm()
-                .title(format!("移除 {what} 的 token？"))
+                .title(tr!("registry.remove_token.title", registry = what))
                 .description(description.clone())
-                .ok_text("移除 token")
+                .ok_text(tr!("registry.remove_token.label"))
                 .ok_variant(ButtonVariant::Danger)
-                .cancel_text("取消")
+                .cancel_text(tr!("common.cancel"))
                 .on_ok(move |_, _, cx| {
                     state.update(cx, |state, cx| state.remove_token(registry.as_deref(), cx));
                     true
@@ -209,13 +232,11 @@ impl RegistryPage {
             let name = name.clone();
             alert
                 .confirm()
-                .title(format!("移除 registry {name}？"))
-                .description(format!(
-                    "会从 config.toml 删去 [registries.{name}] 整张表，以及为它保存的 token。原文件备份为 config.toml.bak。"
-                ))
-                .ok_text("移除 registry")
+                .title(tr!("registry.remove_registry.title", name = name))
+                .description(tr!("registry.remove_registry.body", name = name))
+                .ok_text(tr!("registry.remove_registry.label"))
                 .ok_variant(ButtonVariant::Danger)
-                .cancel_text("取消")
+                .cancel_text(tr!("common.cancel"))
                 .on_ok(move |_, _, cx| {
                     state.update(cx, |state, cx| state.remove_registry(&name, cx));
                     true
@@ -236,16 +257,16 @@ impl RegistryPage {
             .items_center()
             .gap_2()
             .child(Tag::secondary().child(match file {
-                Shown::File(file) if file.legacy => "credentials（旧版文件名）".to_string(),
+                Shown::File(file) if file.legacy => tr!("registry.file.legacy"),
                 Shown::File(_) => "credentials.toml".to_string(),
-                _ => "credentials.toml（尚未创建）".to_string(),
+                _ => tr!("registry.file.missing"),
             }))
             .child(code(path_text, cx))
             .when(matches!(file, Shown::File(_)), |this| {
                 this.child(
                     Clipboard::new("copy-credentials-path")
                         .value(path.display().to_string())
-                        .tooltip("复制路径"),
+                        .tooltip(tr!("common.copy_path")),
                 )
                 .child(reveal_button("reveal-credentials", &path))
             })
@@ -320,7 +341,7 @@ impl RegistryPage {
                 lines = lines.child(said(
                     "mirror-note",
                     Tone::Muted,
-                    "镜像源只代替下载。对 crates.io 发布或退出登录时，cargo 命令后要加 --registry crates-io。",
+                    tr!("registry.mirror.note"),
                     cx,
                 ))
             }
@@ -329,10 +350,7 @@ impl RegistryPage {
                 lines = lines.child(said(
                     format!("undefined/{}", registry.label()),
                     Tone::Danger,
-                    format!(
-                        "config.toml 里没有它的 index（[registries.{}]），cargo 还用不到这个 registry。",
-                        registry.label()
-                    ),
+                    tr!("registry.undefined", name = registry.label()),
                     cx,
                 ))
             }
@@ -349,7 +367,7 @@ impl RegistryPage {
             lines = lines.child(said(
                 format!("legacy-token/{}", registry.label()),
                 Tone::Muted,
-                "token 写在 config.toml 里，是 cargo 不再使用的旧写法。更换或移除时，rsup 会把它一并处理。",
+                tr!("registry.legacy_token"),
                 cx,
             ));
         }
@@ -384,14 +402,14 @@ impl RegistryPage {
                 .child(
                     Button::new("cancel-token")
                         .small()
-                        .label("取消")
+                        .label(tr!("common.cancel"))
                         .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                 )
                 .child(
                     Button::new("save-token")
                         .small()
                         .primary()
-                        .label("保存")
+                        .label(tr!("registry.save"))
                         .disabled(!self.filled(cx))
                         .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                 )
@@ -403,12 +421,12 @@ impl RegistryPage {
                 .child(
                     Clipboard::new(format!("copy-token/{label}"))
                         .value(token.to_string())
-                        .tooltip("复制 token"),
+                        .tooltip(tr!("registry.copy_token")),
                 )
                 .child(
                     Button::new(format!("remove-token/{label}"))
                         .small()
-                        .label("移除 token")
+                        .label(tr!("registry.remove_token.label"))
                         .disabled(locked)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.confirm_remove_token(key.clone(), window, cx)
@@ -420,9 +438,9 @@ impl RegistryPage {
             Button::new(format!("login/{label}"))
                 .small()
                 .label(if registry.token.saved().is_some() {
-                    "更换"
+                    tr!("registry.change")
                 } else {
-                    "登录"
+                    tr!("registry.login")
                 })
                 .disabled(locked)
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -435,7 +453,7 @@ impl RegistryPage {
                     .small()
                     .ghost()
                     .icon(Icon::new(CatalogIcon::Trash))
-                    .tooltip("移除 registry")
+                    .tooltip(tr!("registry.remove_registry.label"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.confirm_remove_registry(name.clone(), window, cx)
                     })),
@@ -474,21 +492,19 @@ impl RegistryPage {
                     .gap_1()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child("还没有 token？在")
+                    .child(tr!("registry.token.create.before"))
                     .child(
                         Link::new("crates-io-tokens")
                             .href(registry::CRATES_IO_TOKENS)
                             .child("crates.io"),
                     )
-                    .child("创建后粘贴到这里。")
+                    .child(tr!("registry.token.create.after"))
             } else {
                 h_flex()
                     .items_center()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(format!(
-                        "粘贴 {name} 的 token，它只保存在本机的 credentials.toml 里。"
-                    ))
+                    .child(tr!("registry.token.hint", name = name))
             })
             .into_any_element()
     }
@@ -504,7 +520,7 @@ impl RegistryPage {
                         .small()
                         .outline()
                         .icon(Icon::new(IconName::Plus))
-                        .label("添加私有 Registry")
+                        .label(tr!("registry.add.label"))
                         .on_click(
                             cx.listener(|this, _, window, cx| this.open(Form::Add, window, cx)),
                         ),
@@ -522,24 +538,24 @@ impl RegistryPage {
             .child(
                 div()
                     .font_weight(FontWeight::MEDIUM)
-                    .child("添加私有 Registry"),
+                    .child(tr!("registry.add.label")),
             )
             .child(field(
-                "名称",
+                tr!("registry.field.name.label"),
                 Input::new(&self.name).small(),
-                "cargo 命令里 --registry 后面的名字，会写进 config.toml 的 [registries.<名称>]",
+                tr!("registry.field.name.hint"),
                 cx,
             ))
             .child(field(
-                "索引地址",
+                tr!("registry.field.index.label"),
                 Input::new(&self.index).small(),
-                "registry 文档里给的 index，稀疏索引以 sparse+https:// 开头",
+                tr!("registry.field.index.hint"),
                 cx,
             ))
             .child(field(
                 "Token",
                 Input::new(&self.token).small().mask_toggle(),
-                "可以留空，以后再登录",
+                tr!("registry.field.token.hint"),
                 cx,
             ))
             .children(self.rejected.as_deref().map(|message| {
@@ -558,14 +574,14 @@ impl RegistryPage {
                     .child(
                         Button::new("cancel-registry")
                             .small()
-                            .label("取消")
+                            .label(tr!("common.cancel"))
                             .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                     )
                     .child(
                         Button::new("save-registry")
                             .small()
                             .primary()
-                            .label("添加")
+                            .label(tr!("registry.add.submit"))
                             .disabled(!self.filled(cx))
                             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                     ),
@@ -609,14 +625,19 @@ fn status(token: &Token) -> Tag {
     }
     .small()
     .child(match token {
-        Token::None => "未保存 token",
-        Token::Saved(_) => "已保存 token",
-        Token::InConfig(_) => "token 在 config.toml",
+        Token::None => tr!("registry.token.none"),
+        Token::Saved(_) => tr!("registry.token.saved"),
+        Token::InConfig(_) => tr!("registry.token.in_config"),
     })
 }
 
 /// A line of a form: what goes in it, the input, and a word on what that is.
-fn field(label: &'static str, input: Input, hint: &'static str, cx: &App) -> AnyElement {
+fn field(
+    label: impl Into<SharedString>,
+    input: Input,
+    hint: impl Into<SharedString>,
+    cx: &App,
+) -> AnyElement {
     let theme = cx.theme();
     h_flex()
         .items_start()
@@ -628,14 +649,14 @@ fn field(label: &'static str, input: Input, hint: &'static str, cx: &App) -> Any
                 .pt_1p5()
                 .text_sm()
                 .text_color(theme.muted_foreground)
-                .child(label),
+                .child(label.into()),
         )
         .child(
             v_flex().flex_1().min_w_0().gap_1().child(input).child(
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(hint),
+                    .child(hint.into()),
             ),
         )
         .into_any_element()
@@ -671,8 +692,8 @@ impl Render for RegistryPage {
         let invalid = match &file {
             Shown::File(file) => file
                 .error()
-                .map(|message| format!("文件不是合法的 TOML，Cargo 会拒绝读取它：{message}")),
-            Shown::Failed(message) => Some(format!("无法读取这个文件：{message}")),
+                .map(|message| tr!("registry.invalid.toml", message = message)),
+            Shown::Failed(message) => Some(tr!("registry.unreadable", message = message)),
             Shown::Missing => None,
         };
         let locked = invalid.is_some();
@@ -685,7 +706,7 @@ impl Render for RegistryPage {
                     .child(note(
                         Icon::new(IconName::Info).small(),
                         Tone::Muted,
-                        "登录 token 保存在这个文件里，只有当前用户可读。rsup 只读写它，不联网校验 token 是否有效。",
+                        tr!("registry.file.note"),
                         cx,
                     ))
                     .when_some(invalid, |this, message| this.child(alert(message, cx)))

@@ -10,6 +10,7 @@ use serde_json::Value;
 use url::Url;
 
 use super::process::Invocation;
+use crate::tr;
 
 /// Where cargo records everything installed with `cargo install`.
 pub fn crates_json(cargo_home: &Path) -> PathBuf {
@@ -75,16 +76,16 @@ impl CrateSource {
         matches!(self, Self::Registry(url) if is_crates_io(url))
     }
 
-    /// What kind of source this is: `crates.io`, `registry`, `git`, `path`, or `其他`.
-    /// An empty source, from before cargo recorded one, is `未知来源`.
-    pub fn kind(&self) -> &'static str {
+    /// What kind of source this is: `crates.io`, `registry`, `git`, `path`, or `common.other`.
+    /// An empty source, from before cargo recorded one, is `crates.source.unknown`.
+    pub fn kind(&self) -> String {
         match self {
-            Self::Registry(url) if is_crates_io(url) => "crates.io",
-            Self::Registry(_) => "registry",
-            Self::Git(_) => "git",
-            Self::Path(_) => "path",
-            Self::Other(raw) if raw.is_empty() => "未知来源",
-            Self::Other(_) => "其他",
+            Self::Registry(url) if is_crates_io(url) => "crates.io".to_string(),
+            Self::Registry(_) => "registry".to_string(),
+            Self::Git(_) => "git".to_string(),
+            Self::Path(_) => "path".to_string(),
+            Self::Other(raw) if raw.is_empty() => tr!("crates.source.unknown"),
+            Self::Other(_) => tr!("common.other"),
         }
     }
 

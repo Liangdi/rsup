@@ -19,6 +19,7 @@ use crate::core::{
     toolchain::CHECK_SUCCESS_CODES,
 };
 use crate::core::{config_toml, crate_updates, process::Invocation, process::Written};
+use crate::tr;
 
 /// How often the output of a running command is read out.
 const OUTPUT_TICK: Duration = Duration::from_millis(150);
@@ -101,12 +102,12 @@ pub enum End {
 impl End {
     /// What the terminal says about it: `完成，用时 00:12`.
     pub fn label(self) -> String {
-        let (how, took) = match self {
-            Self::Done(took) => ("完成", took),
-            Self::Failed(took) => ("失败", took),
-            Self::Cancelled(took) => ("已取消", took),
+        let (key, took) = match self {
+            Self::Done(took) => ("state.end.done", took),
+            Self::Failed(took) => ("state.end.failed", took),
+            Self::Cancelled(took) => ("state.end.cancelled", took),
         };
-        format!("{how}，用时 {}", format_elapsed(took))
+        tr!(key, time = format_elapsed(took))
     }
 }
 
@@ -253,25 +254,25 @@ impl Progress {
     /// How far it has got, in a few words: `编译中 12/25`, or `下载中 · 3 个`. `None` while its
     /// output says nothing.
     fn summary(&self) -> Option<String> {
-        let counted = |what: &str, how_many: usize| match how_many {
-            0 => format!("{what}中"),
-            how_many => format!("{what}中 · {how_many} 个"),
+        let counted = |what: String, how_many: usize| match how_many {
+            0 => tr!("state.phase.counted", what = what),
+            how_many => tr!("state.phase.counted_many", what = what, count = how_many),
         };
         match self.phase {
             Phase::Unsaid => None,
-            Phase::Index => Some("更新索引".into()),
+            Phase::Index => Some(tr!("state.phase.index")),
             Phase::Downloading => Some(match self.units {
-                Some((done, total)) => format!("下载中 {done}/{total}"),
-                None => counted("下载", self.downloaded),
+                Some((done, total)) => tr!("state.phase.downloading", done = done, total = total),
+                None => counted(tr!("state.phase.download"), self.downloaded),
             }),
             Phase::Compiling => Some(match self.units {
                 // How many of the units of the build are done, and how many there are.
-                Some((done, total)) => format!("编译中 {done}/{total}"),
-                None => counted("编译", self.compiled),
+                Some((done, total)) => tr!("state.phase.compiling", done = done, total = total),
+                None => counted(tr!("state.phase.compile"), self.compiled),
             }),
-            Phase::Installing => Some(counted("安装", self.installed)),
-            Phase::Updating => Some(counted("更新", self.updated)),
-            Phase::Removing => Some("移除中".into()),
+            Phase::Installing => Some(counted(tr!("state.phase.install"), self.installed)),
+            Phase::Updating => Some(counted(tr!("state.phase.update"), self.updated)),
+            Phase::Removing => Some(tr!("state.phase.removing")),
         }
     }
 
@@ -397,13 +398,22 @@ impl Job {
     /// knowing unsaid: which crate is being updated.
     pub fn title(&self) -> String {
         if self.finished == 0 && self.steps.is_empty() {
-            return format!("正在{}", self.step.heading);
+            return tr!("state.title.one", heading = self.step.heading);
         }
         let total = self.step_count();
-        let which = format!("（{}/{}）", (self.finished + 1).min(total), total);
+        let which = tr!(
+            "state.count",
+            current = (self.finished + 1).min(total),
+            total = total
+        );
         match self.step.target.as_deref() {
-            Some(target) => format!("正在{} {}{}", self.subject, target, which),
-            None => format!("正在{}{}", self.subject, which),
+            Some(target) => tr!(
+                "state.title.batch",
+                subject = self.subject,
+                target = target,
+                which = which
+            ),
+            None => tr!("state.title.alone", subject = self.subject, which = which),
         }
     }
 
@@ -654,11 +664,11 @@ impl RustState {
         let Some(snapshot) = self.snapshot.as_ref() else {
             return;
         };
-        let about = format!("把 {toolchain} 设为默认工具链");
+        let about = tr!("state.toolchain.default.about", toolchain = toolchain);
         self.run(
             Task::one(
                 about,
-                format!("{toolchain} 已设为默认工具链"),
+                tr!("state.toolchain.default.done", toolchain = toolchain),
                 After::Reload,
                 snapshot.rustup().set_default(toolchain),
             ),
@@ -669,13 +679,16 @@ impl RustState {
 
     /// Installs the toolchain called `name`, or says why that is not a name to install.
     pub fn install_toolchain(&mut self, name: &str, cx: &mut Context<Self>) -> Result<(), String> {
-        let snapshot = self.snapshot.as_ref().ok_or("还没有读到环境信息")?;
+        let snapshot = self
+            .snapshot
+            .as_ref()
+            .ok_or_else(|| tr!("state.no_snapshot"))?;
         let invocation = snapshot.rustup().install(name)?;
         let name = name.trim();
         self.run(
             Task::one(
-                format!("安装工具链 {name}"),
-                format!("工具链 {name} 安装完成"),
+                tr!("state.toolchain.install.about", name = name),
+                tr!("state.toolchain.install.done", name = name),
                 After::ReloadToolchains,
                 invocation,
             ),
@@ -692,8 +705,8 @@ impl RustState {
         };
         self.run(
             Task::one(
-                format!("更新工具链 {toolchain}"),
-                format!("工具链 {toolchain} 已更新"),
+                tr!("state.toolchain.update.about", toolchain = toolchain),
+                tr!("state.toolchain.update.done", toolchain = toolchain),
                 After::ReloadToolchains,
                 snapshot.rustup().update(toolchain),
             )
@@ -710,8 +723,8 @@ impl RustState {
         };
         self.run(
             Task::one(
-                "更新全部工具链".into(),
-                "工具链已全部更新".into(),
+                tr!("state.toolchain.update_all.about"),
+                tr!("state.toolchain.update_all.done"),
                 After::ReloadToolchains,
                 snapshot.rustup().update_all(),
             ),
@@ -727,7 +740,7 @@ impl RustState {
         };
         self.run(
             Task::one(
-                "检查工具链更新".into(),
+                tr!("state.toolchain.check.about"),
                 // Replaced by what the check reports.
                 String::new(),
                 After::Updates,
@@ -777,7 +790,7 @@ impl RustState {
         };
         let Some(cargo) = snapshot.cargo() else {
             cx.emit(Event::Notice {
-                message: snapshot.no_cargo("无法更新全局包"),
+                message: snapshot.no_cargo(&tr!("state.cannot.update_crates")),
                 error: true,
             });
             return;
@@ -804,14 +817,23 @@ impl RustState {
                 Ok(invocation) => invocation,
                 Err(reason) => {
                     cx.emit(Event::Notice {
-                        message: format!("无法更新 {}：{reason}", krate.name),
+                        message: tr!(
+                            "state.crates.update.failed",
+                            name = krate.name,
+                            reason = reason
+                        ),
                         error: true,
                     });
                     return;
                 }
             };
             steps.push(Step {
-                heading: format!("更新 {} {} → {}", krate.name, krate.version, update.latest),
+                heading: tr!(
+                    "state.crates.update.heading",
+                    name = krate.name,
+                    version = krate.version,
+                    latest = update.latest
+                ),
                 target: Some(krate.name.clone()),
                 invocation,
             });
@@ -821,11 +843,15 @@ impl RustState {
             [] => return,
             [(krate, update)] => (
                 steps[0].heading.clone(),
-                format!("{} 已更新到 {}", krate.name, update.latest),
+                tr!(
+                    "state.crates.update.done",
+                    name = krate.name,
+                    latest = update.latest
+                ),
             ),
             many => (
-                "更新全局包".to_string(),
-                format!("{} 个全局包已更新", many.len()),
+                tr!("state.crates.update.about"),
+                tr!("state.crates.update.many_done", count = many.len()),
             ),
         };
         self.run(
@@ -847,15 +873,15 @@ impl RustState {
         };
         let (Some(cargo), cargo_home) = (snapshot.cargo(), &snapshot.paths.cargo_home.path) else {
             cx.emit(Event::Notice {
-                message: snapshot.no_cargo("无法卸载全局包"),
+                message: snapshot.no_cargo(&tr!("state.cannot.uninstall_crates")),
                 error: true,
             });
             return;
         };
         self.run(
             Task::one(
-                format!("卸载 {name}"),
-                format!("{name} 已卸载"),
+                tr!("state.crates.uninstall.heading", name = name),
+                tr!("state.crates.uninstall.done", name = name),
                 After::Reload,
                 core::crates_meta::uninstall(&cargo, cargo_home, name),
             ),
@@ -950,9 +976,7 @@ impl RustState {
         load(
             cx,
             move || {
-                let cargo = cargo.ok_or_else(|| {
-                    "没有找到 cargo：已安装的工具链都不带 cargo，无法读取依赖树".to_string()
-                })?;
+                let cargo = cargo.ok_or_else(|| tr!("state.cargo.missing.tree"))?;
                 project.tree(&cargo, with_dev)
             },
             |this, tree, _| {
@@ -1058,7 +1082,7 @@ impl RustState {
         };
         let Some(cargo) = cargo else {
             cx.emit(Event::Notice {
-                message: "没有找到 cargo：已安装的工具链都不带 cargo，无法更新依赖".into(),
+                message: tr!("state.cannot.update_dependencies"),
                 error: true,
             });
             return;
@@ -1068,7 +1092,12 @@ impl RustState {
             let locked = dependency.locked.as_deref().unwrap_or_default();
             let next = update.update_for(locked).unwrap_or_default();
             steps.push(Step {
-                heading: format!("更新 {} {locked} → {next}", dependency.name),
+                heading: tr!(
+                    "state.deps.update.heading",
+                    name = dependency.name,
+                    locked = locked,
+                    next = next
+                ),
                 target: Some(dependency.name.clone()),
                 invocation: updates::update(&cargo, &project, dependency),
             });
@@ -1077,11 +1106,14 @@ impl RustState {
             [] => return,
             [only] => (
                 only.heading.clone(),
-                format!("{} 已更新", only.target.clone().unwrap_or_default()),
+                tr!(
+                    "state.deps.update.done",
+                    name = only.target.clone().unwrap_or_default()
+                ),
             ),
             many => (
-                "更新依赖".to_string(),
-                format!("{} 个依赖已更新", many.len()),
+                tr!("state.deps.update.about"),
+                tr!("state.deps.update.many_done", count = many.len()),
             ),
         };
         self.run(
@@ -1104,15 +1136,15 @@ impl RustState {
         };
         let Some(cargo) = cargo else {
             cx.emit(Event::Notice {
-                message: "没有找到 cargo：已安装的工具链都不带 cargo，无法更新依赖".into(),
+                message: tr!("state.cannot.update_dependencies"),
                 error: true,
             });
             return;
         };
         self.run(
             Task::one(
-                "更新全部依赖".into(),
-                "Cargo.lock 里的依赖已全部更新".into(),
+                tr!("state.deps.update_all.about"),
+                tr!("state.deps.update_all.done"),
                 After::ReloadProject,
                 updates::update_all(&cargo, &project.root),
             ),
@@ -1146,8 +1178,8 @@ impl RustState {
             move |this, written, cx| {
                 this.config_written(
                     written,
-                    format!("镜像源已切换为{label}"),
-                    format!("无法切换为{label}"),
+                    tr!("state.registry.switched", label = label),
+                    tr!("state.registry.switch_failed", label = label),
                     cx,
                 )
             },
@@ -1164,7 +1196,12 @@ impl RustState {
             cx,
             move || config_toml::save(&cargo_home, &content).map_err(|error| error.to_string()),
             |this, written, cx| {
-                this.config_written(written, "配置已保存".into(), "无法保存配置".into(), cx)
+                this.config_written(
+                    written,
+                    tr!("state.config.saved"),
+                    tr!("state.config.save_failed"),
+                    cx,
+                )
             },
         );
         Ok(())
@@ -1239,7 +1276,7 @@ impl RustState {
             cx,
             move || {
                 config_toml::create_initial(&cargo_home)
-                    .map_err(|error| format!("无法创建配置文件：{error}"))
+                    .map_err(|error| tr!("state.config.create_failed", error = error))
             },
             |this, created: Result<core::CargoConfig, String>, cx| match created {
                 Ok(config) => {
@@ -1247,7 +1284,7 @@ impl RustState {
                         snapshot.config = Ok(Some(config));
                     }
                     cx.emit(Event::Notice {
-                        message: "已创建 config.toml".into(),
+                        message: tr!("state.config.created"),
                         error: false,
                     });
                 }
@@ -1274,7 +1311,7 @@ impl RustState {
         let registry = registry.map(str::to_string);
         let token = token.trim().to_string();
         let label = label_of(registry.as_deref());
-        let failed = format!("无法保存 {label} 的 token");
+        let failed = tr!("state.token.save_failed", registry = label);
         load(
             cx,
             move || {
@@ -1284,7 +1321,13 @@ impl RustState {
             move |this, files, cx| {
                 this.registries_changed(
                     files,
-                    move |files| format!("已保存 {label} 的 token{}", legacy_note(files)),
+                    move |files| {
+                        tr!(
+                            "state.token.saved",
+                            registry = label,
+                            legacy = legacy_note(files)
+                        )
+                    },
                     failed,
                     cx,
                 )
@@ -1300,7 +1343,7 @@ impl RustState {
         };
         let registry = registry.map(str::to_string);
         let label = label_of(registry.as_deref());
-        let failed = format!("无法移除 {label} 的 token");
+        let failed = tr!("state.token.remove_failed", registry = label);
         load(
             cx,
             move || {
@@ -1310,7 +1353,13 @@ impl RustState {
             move |this, files, cx| {
                 this.registries_changed(
                     files,
-                    move |files| format!("已移除 {label} 的 token{}", legacy_note(files)),
+                    move |files| {
+                        tr!(
+                            "state.token.removed",
+                            registry = label,
+                            legacy = legacy_note(files)
+                        )
+                    },
                     failed,
                     cx,
                 )
@@ -1341,14 +1390,14 @@ impl RustState {
                 .any(|registry| registry.name.as_deref() == Some(&name))
         });
         if known {
-            return Err(format!("registry {name} 已经在列表里了"));
+            return Err(tr!("state.registry.known", name = name));
         }
         let Some(cargo_home) = self.cargo_home() else {
             return Ok(());
         };
         let index = index.trim().to_string();
         let token = (!token.is_empty()).then(|| token.to_string());
-        let failed = format!("无法添加 registry {name}");
+        let failed = tr!("state.registry.add_failed", name = name);
         let added = name.clone();
         load(
             cx,
@@ -1362,11 +1411,16 @@ impl RustState {
                     move |files| {
                         let backup = files.config.as_ref().map_or_else(String::new, backup_note);
                         let saved = if files.credentials.is_some() {
-                            "，token 已保存"
+                            tr!("state.registry.added_token")
                         } else {
-                            ""
+                            String::new()
                         };
-                        format!("已添加 registry {added}{backup}{saved}")
+                        tr!(
+                            "state.registry.added",
+                            name = added,
+                            backup = backup,
+                            saved = saved
+                        )
                     },
                     failed,
                     cx,
@@ -1382,7 +1436,7 @@ impl RustState {
             return;
         };
         let name = name.to_string();
-        let failed = format!("无法移除 registry {name}");
+        let failed = tr!("state.registry.remove_failed", name = name);
         let removed = name.clone();
         load(
             cx,
@@ -1394,7 +1448,7 @@ impl RustState {
                     files,
                     move |files| {
                         let backup = files.config.as_ref().map_or_else(String::new, backup_note);
-                        format!("已移除 registry {removed}{backup}")
+                        tr!("state.registry.removed", name = removed, backup = backup)
                     },
                     failed,
                     cx,
@@ -1566,7 +1620,7 @@ impl RustState {
                 .err()
                 .map(ToString::to_string)
                 .or_else(|| core::process::explain(output.lines.iter().map(String::as_str)))
-                .unwrap_or_else(|| "命令没有成功结束".to_string());
+                .unwrap_or_else(|| tr!("state.failed.unknown"));
             job.failed.push(Failed {
                 heading: job.step.heading.clone(),
                 target: job.step.target.clone(),
@@ -1660,7 +1714,12 @@ impl RustState {
             let subject = if worked == 0 && undone <= 1 {
                 job.subject.clone()
             } else {
-                format!("{}（已完成 {worked} 个，未完成 {undone} 个）", job.subject)
+                tr!(
+                    "state.cancelled.subject",
+                    subject = job.subject,
+                    worked = worked,
+                    undone = undone
+                )
             };
             Outcome::Cancelled(subject)
         } else if job.failed.is_empty() {
@@ -1786,21 +1845,24 @@ fn failure_message(job: &Job, worked: usize) -> String {
                 .target
                 .clone()
                 .unwrap_or_else(|| failed.heading.clone());
-            format!("{what}：{}", failed.reason)
+            tr!("state.failure.item", what = what, reason = failed.reason)
         })
         .collect::<Vec<_>>()
-        .join("；");
+        .join(&tr!("state.failure.separator"));
     if worked == 0 {
-        format!(
-            "{}：{} 个都没有更新（{listed}）",
-            job.subject,
-            job.failed.len()
+        tr!(
+            "state.failure.none",
+            subject = job.subject,
+            count = job.failed.len(),
+            listed = listed
         )
     } else {
-        format!(
-            "{}：{worked} 个已更新，{} 个没有更新（{listed}）",
-            job.subject,
-            job.failed.len()
+        tr!(
+            "state.failure.some",
+            subject = job.subject,
+            worked = worked,
+            count = job.failed.len(),
+            listed = listed
         )
     }
 }
@@ -1811,7 +1873,7 @@ fn failure_output(job: &Job) -> Vec<String> {
     let mut lines = Vec::new();
     for failed in &job.failed {
         if job.finished > 1 {
-            lines.push(format!("── {}", failed.heading));
+            lines.push(tr!("state.failure.heading", heading = failed.heading));
         }
         lines.extend(failed.output.iter().cloned());
     }
@@ -1825,9 +1887,9 @@ fn summarise_updates(updates: &[Update]) -> String {
         .filter(|update| update.version.is_some())
         .collect();
     match outdated.as_slice() {
-        [] => "所有工具链都已是最新".to_string(),
-        [one] => format!("{} 有可用更新", one.toolchain),
-        many => format!("有 {} 个工具链可以更新", many.len()),
+        [] => tr!("state.updates.all_current"),
+        [one] => tr!("state.updates.one", toolchain = one.toolchain),
+        many => tr!("state.updates.many", count = many.len()),
     }
 }
 
@@ -1840,9 +1902,9 @@ fn label_of(registry: Option<&str>) -> String {
 /// config.toml.bak`.
 fn backup_note(written: &core::Written) -> String {
     written.backup.as_ref().map_or_else(String::new, |path| {
-        format!(
-            "，原文件备份为 {}",
-            path.file_name().unwrap_or_default().to_string_lossy()
+        tr!(
+            "state.backup",
+            file = path.file_name().unwrap_or_default().to_string_lossy()
         )
     })
 }
@@ -1851,10 +1913,7 @@ fn backup_note(written: &core::Written) -> String {
 /// token`.
 fn legacy_note(files: &registry::Files) -> String {
     files.config.as_ref().map_or_else(String::new, |written| {
-        format!(
-            "，并移除了 config.toml 里的旧 token{}",
-            backup_note(written)
-        )
+        tr!("state.legacy_token", backup = backup_note(written))
     })
 }
 

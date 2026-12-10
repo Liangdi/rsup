@@ -1,4 +1,5 @@
 mod core;
+mod i18n;
 mod ui;
 
 // The icons the UI asks for that the component bundle does not carry, `X` and `Eraser` among
@@ -26,6 +27,8 @@ impl gpui_kit::AssetSource for AppAssets {
 }
 
 fn main() {
+    // The language the interface speaks, before anything is drawn in it.
+    i18n::init();
     gpui_kit::application().with_assets(AppAssets).run(|cx| {
         gpui_kit::init(cx);
         #[cfg(target_os = "macos")]

@@ -42,6 +42,7 @@ use gpui_kit::{
 use std::path::PathBuf;
 
 use crate::core::{RegistrySource, recent};
+use crate::{i18n, tr};
 use config::ConfigPage;
 use crates::CratesPage;
 use gpui_kit::TestSupportExt as _;
@@ -78,31 +79,34 @@ impl Page {
     /// the pages in it. The first section is the two pages that have no title over them.
     const SECTIONS: [(&str, &[Page]); 3] = [
         ("", &[Page::Overview, Page::Project]),
-        ("环境", &[Page::Toolchains, Page::Crates]),
-        ("源与配置", &[Page::Registry, Page::Config]),
+        ("nav.section.environment", &[Page::Toolchains, Page::Crates]),
+        ("nav.section.sources", &[Page::Registry, Page::Config]),
     ];
 
-    fn title(self) -> &'static str {
-        match self {
-            Page::Overview => "概览",
-            Page::Project => "当前项目",
-            Page::Toolchains => "工具链",
-            Page::Crates => "全局包",
-            Page::Registry => "Registry",
-            Page::Config => "配置中心",
-        }
+    /// The page's name, in the language the interface speaks.
+    fn title(self) -> String {
+        let key = match self {
+            Page::Overview => "nav.overview",
+            Page::Project => "nav.project",
+            Page::Toolchains => "nav.toolchains",
+            Page::Crates => "nav.crates",
+            Page::Registry => "nav.registry",
+            Page::Config => "nav.config",
+        };
+        tr!(key)
     }
 
     /// What the page is for, in a line under its title.
-    fn subtitle(self) -> &'static str {
-        match self {
-            Page::Overview => "本机的 rustup、工具链与目录占用",
-            Page::Project => "这个 Cargo 项目的依赖、版本与依赖树",
-            Page::Toolchains => "rustup 装好的工具链、组件与编译目标",
-            Page::Crates => "cargo install 装好的全局命令",
-            Page::Registry => "crates.io 与私有源的登录 token",
-            Page::Config => "~/.cargo/config.toml 与镜像源",
-        }
+    fn subtitle(self) -> String {
+        let key = match self {
+            Page::Overview => "subtitle.overview",
+            Page::Project => "subtitle.project",
+            Page::Toolchains => "subtitle.toolchains",
+            Page::Crates => "subtitle.crates",
+            Page::Registry => "subtitle.registry",
+            Page::Config => "subtitle.config",
+        };
+        tr!(key)
     }
 
     fn icon(self) -> Icon {
@@ -221,7 +225,8 @@ impl Workbench {
 
     /// The window around `state`: the pages read it, and the terminal follows its jobs.
     fn around(state: Entity<RustState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索名称或命令"));
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr!("crates.search.placeholder")));
         let terminal = cx.new(|cx| TerminalView::new(&state, cx));
         let overview = cx.new(|cx| OverviewPage::new(&state, cx));
         let toolchains = cx.new(|cx| ToolchainsPage::new(&state, window, cx));
@@ -272,6 +277,30 @@ impl Workbench {
         this
     }
 
+    /// Switches the interface to the language `tag`, and redraws everything in it.
+    ///
+    /// What is drawn is read again on the next frame, but a field's placeholder is part of the
+    /// field itself, made once with the window: those are made again, with what was typed in them.
+    fn set_language(&mut self, tag: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        if i18n::is(tag) {
+            return;
+        }
+        i18n::set(tag);
+        widgets::relabel(
+            &mut self.search,
+            tr!("crates.search.placeholder"),
+            window,
+            cx,
+        );
+        self.toolchains
+            .update(cx, |page, cx| page.relabel(window, cx));
+        self.project.update(cx, |page, cx| page.relabel(window, cx));
+        self.registry
+            .update(cx, |page, cx| page.relabel(window, cx));
+        cx.refresh_windows();
+        cx.notify();
+    }
+
     fn select(&mut self, page: Page, cx: &mut Context<Self>) {
         if self.page != page {
             self.page = page;
@@ -293,7 +322,7 @@ impl Workbench {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("选择 Cargo 项目的目录".into()),
+            prompt: Some(tr!("project.pick.directory").into()),
         });
         let state = self.state.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -312,10 +341,7 @@ impl Workbench {
                 state.update(cx, |state, cx| match &opened {
                     Some(root) => state.open_project(root.clone(), cx),
                     None => cx.emit(Event::Notice {
-                        message: format!(
-                            "{} 不是 Cargo 项目：它和它的上级目录里都没有 Cargo.toml",
-                            path.display()
-                        ),
+                        message: tr!("project.not_a_project", path = path.display()),
                         error: true,
                     }),
                 });
@@ -339,7 +365,7 @@ impl Workbench {
                     }
                     Outcome::Cancelled(subject) => {
                         window.push_notification(
-                            Notification::warning(format!("已取消：{subject}")),
+                            Notification::warning(tr!("notice.cancelled", subject = subject)),
                             cx,
                         );
                     }
@@ -350,7 +376,7 @@ impl Workbench {
             }
             Event::Notice { message, error } => {
                 let note = if *error {
-                    Notification::error(message.clone()).title("操作没有完成")
+                    Notification::error(message.clone()).title(tr!("notice.failed.title"))
                 } else {
                     Notification::success(message.clone())
                 };
@@ -364,9 +390,9 @@ impl Workbench {
         let collapsed = self.sidebar_collapsed;
         let dark = cx.theme().is_dark();
         let theme_label = if dark {
-            "切换为浅色主题"
+            tr!("app.theme.to_light")
         } else {
-            "切换为深色主题"
+            tr!("app.theme.to_dark")
         };
         let theme_icon = if dark { IconName::Sun } else { IconName::Moon };
         let toggle_sidebar = SidebarToggleButton::new().collapsed(collapsed).on_click({
@@ -404,7 +430,7 @@ impl Workbench {
                         .small()
                         .text_color(cx.theme().sidebar_foreground.opacity(0.8)),
                 )
-                .child(Label::new("深色模式").text_sm())
+                .child(Label::new(tr!("app.theme.dark")).text_sm())
                 .child(div().flex_1())
                 .child(
                     Switch::new("toggle-theme")
@@ -422,6 +448,49 @@ impl Workbench {
                 )
                 .into_any_element()
         };
+        // Collapsed, the language switch has room for one name only: the one it would turn to.
+        let toggle_language = if collapsed {
+            let (to, name) = if i18n::is(i18n::ZH_CN) {
+                (i18n::EN, "EN")
+            } else {
+                (i18n::ZH_CN, "中")
+            };
+            Button::new("toggle-language")
+                .ghost()
+                .small()
+                .label(name)
+                .tooltip(tr!("app.language.toggle"))
+                .on_click(cx.listener(move |this, _, window, cx| this.set_language(to, window, cx)))
+                .into_any_element()
+        } else {
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .child(Label::new(tr!("app.language.label")).text_sm())
+                .child(div().flex_1())
+                .child(
+                    Button::new("language-zh-cn")
+                        .ghost()
+                        .xsmall()
+                        .label("中文")
+                        .selected(i18n::is(i18n::ZH_CN))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_language(i18n::ZH_CN, window, cx)
+                        })),
+                )
+                .child(
+                    Button::new("language-en")
+                        .ghost()
+                        .xsmall()
+                        .label("English")
+                        .selected(i18n::is(i18n::EN))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_language(i18n::EN, window, cx)
+                        })),
+                )
+                .into_any_element()
+        };
         let item = |page: Page| {
             let view = view.clone();
             SidebarMenuItem::new(page.title())
@@ -436,7 +505,7 @@ impl Workbench {
             if title.is_empty() {
                 NavItem::Menu(Box::new(menu))
             } else {
-                NavItem::Group(Box::new(SidebarGroup::new(title).children([menu])))
+                NavItem::Group(Box::new(SidebarGroup::new(tr!(title)).children([menu])))
             }
         });
 
@@ -460,7 +529,7 @@ impl Workbench {
                                         .font_weight(FontWeight::SEMIBOLD),
                                 )
                                 .child(
-                                    Label::new("Rust 环境管理")
+                                    Label::new(tr!("app.tagline"))
                                         .text_xs()
                                         .text_color(cx.theme().sidebar_foreground.opacity(0.7)),
                                 ),
@@ -468,7 +537,7 @@ impl Workbench {
                     }),
             )
             .children(sections)
-            .footer(toggle_theme)
+            .footer(v_flex().gap_2().child(toggle_language).child(toggle_theme))
     }
 
     fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -516,9 +585,9 @@ impl Workbench {
                         .small()
                         .icon(Icon::new(IconName::FolderOpen))
                         .tooltip(if project_open {
-                            "打开另一个 Cargo 项目"
+                            tr!("project.open.other")
                         } else {
-                            "打开 Cargo 项目"
+                            tr!("project.open.label")
                         })
                         .on_click(
                             cx.listener(|this, _, window, cx| this.choose_project(window, cx)),
@@ -532,9 +601,9 @@ impl Workbench {
                             .icon(Icon::new(CatalogIcon::X))
                             .disabled(busy)
                             .tooltip(if busy {
-                                "正在更新，先取消"
+                                tr!("project.close.busy")
                             } else {
-                                "关闭项目"
+                                tr!("project.close.label")
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.update(cx, |state, cx| state.close_project(cx));
@@ -555,7 +624,7 @@ impl Workbench {
                     .small()
                     .icon(Icon::new(IconName::RefreshCw))
                     .loading(busy)
-                    .tooltip("刷新")
+                    .tooltip(tr!("common.refresh"))
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             )
     }
@@ -580,31 +649,31 @@ impl Workbench {
             .and_then(|snapshot| snapshot.toolchains.as_ref().ok())
             .and_then(|toolchains| toolchains.primary());
 
-        let mut tasks: Vec<&str> = Vec::new();
+        let mut tasks: Vec<String> = Vec::new();
         if state.refreshing {
-            tasks.push("读取环境");
+            tasks.push(tr!("status.reading.environment"));
         }
         // Measuring starts only once there is a snapshot to measure from.
         let measuring = state.snapshot.is_some() && state.disk.rustup_home == DirSize::Measuring;
         if measuring {
-            tasks.push("统计磁盘占用");
+            tasks.push(tr!("status.reading.disk"));
         }
         if state
             .details
             .values()
             .any(|details| matches!(details, Loadable::Loading))
         {
-            tasks.push("读取组件");
+            tasks.push(tr!("status.reading.details"));
         }
 
         if let Some(toolchain) = toolchain {
             bar = bar
-                .left("默认工具链")
+                .left(tr!("status.default_toolchain"))
                 .left(Tag::primary().small().child(toolchain.name.clone()));
         }
         if let Some(registry) = registry {
             bar = bar
-                .left("镜像源")
+                .left(tr!("status.registry"))
                 .left(registry_tag(registry).small().child(registry.label()));
         }
         if let Some(job) = state.job() {
@@ -615,7 +684,7 @@ impl Workbench {
                 .output()
                 .last()
                 .cloned()
-                .unwrap_or_else(|| "正在启动…".to_string());
+                .unwrap_or_else(|| tr!("status.starting"));
             bar = bar
                 .right(Spinner::new().xsmall())
                 // Wide enough for the name of the batch, the crate it is on, and the count.
@@ -635,7 +704,7 @@ impl Workbench {
                 })
                 .when(progress.failed > 0, |bar| {
                     bar.right(
-                        ellipsis(format!("{} 个失败", progress.failed))
+                        ellipsis(tr!("status.job.failed", count = progress.failed))
                             .max_w(px(110.))
                             .text_color(cx.theme().danger),
                     )
@@ -649,15 +718,16 @@ impl Workbench {
                     Button::new("cancel-job")
                         .ghost()
                         .small()
-                        .label("取消")
+                        .label(tr!("common.cancel"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.update(cx, |state, cx| state.cancel_job(cx));
                         })),
                 );
         } else if !tasks.is_empty() {
-            bar = bar
-                .right(Spinner::new().xsmall())
-                .right(format!("正在{}…", tasks.join("、")));
+            bar = bar.right(Spinner::new().xsmall()).right(tr!(
+                "status.refreshing",
+                tasks = tasks.join(&tr!("common.enumeration_separator"))
+            ));
         }
         bar.right(
             Button::new("toggle-terminal")
@@ -670,9 +740,9 @@ impl Workbench {
                 }))
                 .selected(terminal_open)
                 .tooltip(if terminal_open {
-                    "隐藏终端"
+                    tr!("status.terminal.hide")
                 } else {
-                    "显示终端"
+                    tr!("status.terminal.show")
                 })
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.terminal.update(cx, |terminal, cx| terminal.toggle(cx))
@@ -688,7 +758,7 @@ fn show_failure(window: &mut Window, cx: &mut App, message: &str, output: &[Stri
     let output = output.to_vec();
     window.open_dialog(cx, move |dialog, _, _| {
         dialog
-            .title("操作失败")
+            .title(tr!("dialog.failure.title"))
             .child(
                 v_flex()
                     .gap_3()
@@ -701,7 +771,7 @@ fn show_failure(window: &mut Window, cx: &mut App, message: &str, output: &[Stri
                             .child(message.clone()),
                     )
                     .child(
-                        Label::new(format!("命令输出（{} 行）", output.len()))
+                        Label::new(tr!("dialog.failure.output", lines = output.len()))
                             .text_xs()
                             .text_color(theme.muted_foreground),
                     )
@@ -723,7 +793,7 @@ fn show_failure(window: &mut Window, cx: &mut App, message: &str, output: &[Stri
                 h_flex().w_full().justify_end().child(
                     Button::new("close-failure")
                         .small()
-                        .label("关闭")
+                        .label(tr!("common.close"))
                         .on_click(|_, window, cx| window.close_dialog(cx)),
                 ),
             )
@@ -747,7 +817,7 @@ fn no_project(state: &Entity<RustState>, cx: &mut Context<Workbench>) -> AnyElem
     let mut content = EmptyContent::new().child(
         Button::new("choose-project")
             .primary()
-            .label("选择目录…")
+            .label(tr!("project.none.choose"))
             .on_click(cx.listener(|this, _, window, cx| this.choose_project(window, cx))),
     );
     if !recent.is_empty() {
@@ -755,8 +825,8 @@ fn no_project(state: &Entity<RustState>, cx: &mut Context<Workbench>) -> AnyElem
     }
     widgets::empty_state(
         gpui_kit::assets::IconName::Package,
-        "还没有打开 Cargo 项目",
-        "在 Cargo 项目里启动 rsup 会自动打开它，也可以在下面挑一个打开过的。",
+        tr!("project.none.title"),
+        tr!("project.none.body"),
     )
     .content(content)
     .into_any_element()
@@ -778,7 +848,7 @@ fn recent_projects(
                 .pb_1()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("最近打开"),
+                .child(tr!("project.recent")),
         )
         .children(roots.iter().enumerate().map(|(at, root)| {
             let root = root.clone();

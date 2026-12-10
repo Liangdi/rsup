@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::tr;
 use toml::Value;
 use toml_edit::{DocumentMut, Item, Table, TableLike};
 use url::Url;
@@ -21,11 +22,11 @@ pub enum Mirror {
 impl Mirror {
     pub const ALL: [Mirror; 3] = [Mirror::Rsproxy, Mirror::Ustc, Mirror::Tuna];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Self::Rsproxy => "字节 RsProxy",
-            Self::Ustc => "中科大 USTC",
-            Self::Tuna => "清华 TUNA",
+            Self::Rsproxy => tr!("config.mirror.rsproxy"),
+            Self::Ustc => tr!("config.mirror.ustc"),
+            Self::Tuna => tr!("config.mirror.tuna"),
         }
     }
 
@@ -75,11 +76,15 @@ pub enum RegistrySource {
 impl RegistrySource {
     pub fn label(&self) -> String {
         match self {
-            Self::Official => "官方默认源".to_string(),
-            Self::Mirror(mirror) => mirror.label().to_string(),
-            Self::Custom { name, url } if url.is_empty() => format!("自定义源（{name}）"),
-            Self::Custom { name, url } => format!("自定义源（{name} · {url}）"),
-            Self::Invalid(_) => "配置文件语法错误".to_string(),
+            Self::Official => tr!("config.source.official"),
+            Self::Mirror(mirror) => mirror.label(),
+            Self::Custom { name, url } if url.is_empty() => {
+                tr!("config.source.custom", name = name)
+            }
+            Self::Custom { name, url } => {
+                tr!("config.source.custom_url", name = name, url = url)
+            }
+            Self::Invalid(_) => tr!("config.source.invalid"),
         }
     }
 }
@@ -258,9 +263,11 @@ fn mirror_serving(url: &str) -> Option<Mirror> {
 }
 
 /// What [`create_initial`] writes: comments only, so the file is valid TOML and changes nothing.
-pub const INITIAL_CONTENT: &str = "# Cargo 用户级配置。\n# 可配置的字段见 https://doc.rust-lang.org/cargo/reference/config.html\n";
+pub fn initial_content() -> String {
+    tr!("config.initial_content")
+}
 
-/// Creates a `config.toml` holding only [`INITIAL_CONTENT`].
+/// Creates a `config.toml` holding only [`initial_content`].
 ///
 /// Fails when the file already exists rather than overwriting it.
 pub fn create_initial(cargo_home: &Path) -> io::Result<CargoConfig> {
@@ -272,7 +279,7 @@ pub fn create_initial(cargo_home: &Path) -> io::Result<CargoConfig> {
         .write(true)
         .create_new(true)
         .open(&path)?;
-    file.write_all(INITIAL_CONTENT.as_bytes())?;
+    file.write_all(initial_content().as_bytes())?;
     read(&path, false)
 }
 
@@ -293,9 +300,9 @@ impl Choice {
         Choice::Mirror(Mirror::Tuna),
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Self::Official => "官方默认源",
+            Self::Official => tr!("config.source.official"),
             Self::Mirror(mirror) => mirror.label(),
         }
     }
@@ -482,7 +489,7 @@ fn sub_tables<'a>(root: &'a mut Table, name: &str) -> Result<&'a mut dyn TableLi
             Item::Table(table)
         })
         .as_table_like_mut()
-        .ok_or_else(|| format!("`{name}` 在配置中不是一个表"))
+        .ok_or_else(|| tr!("core.config.not_a_table", name = name))
 }
 
 /// The table called `name` inside `parent`, created when it is missing; `path` is where it lies.
@@ -495,7 +502,7 @@ pub(super) fn table<'a>(
         .entry(name)
         .or_insert_with(|| Item::Table(Table::new()))
         .as_table_like_mut()
-        .ok_or_else(|| format!("`{path}` 在配置中不是一个表"))
+        .ok_or_else(|| tr!("core.config.not_a_table", name = path))
 }
 
 /// Sets the string at `key` in `table`, keeping the comments a value there already carries, and
@@ -915,7 +922,7 @@ registry = "sparse+https://rsproxy.cn/index/"
 
         let created = create_initial(&cargo_home).unwrap();
         assert_eq!(created.path, config_path(&cargo_home));
-        assert_eq!(created.content, INITIAL_CONTENT);
+        assert_eq!(created.content, initial_content());
         assert_eq!(created.registry, RegistrySource::Official);
 
         fs::write(config_path(&cargo_home), "[build]\njobs = 2\n").unwrap();

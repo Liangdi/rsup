@@ -10,6 +10,7 @@ use super::{
     env,
     process::{self, Invocation},
 };
+use crate::tr;
 
 /// The rustup executable every query goes through.
 #[derive(Debug, Clone)]
@@ -136,17 +137,17 @@ impl Rustup {
     pub fn install(&self, name: &str) -> Result<Invocation, String> {
         let name = name.trim();
         if name.is_empty() {
-            return Err("请输入要安装的工具链名称，例如 nightly 或 1.85.0".into());
+            return Err(tr!("core.toolchain.name.empty"));
         }
-        let rejected = |reason: &str| Err(format!("工具链名称{reason}"));
+        let rejected = |reason: &str| Err(tr!("core.toolchain.name.refused", reason = tr!(reason)));
         if name.starts_with('-') {
-            return rejected("不能以 - 开头");
+            return rejected("core.toolchain.name.dash");
         }
         if name.starts_with('+') {
-            return rejected("不需要以 + 开头");
+            return rejected("core.toolchain.name.plus");
         }
         if name.chars().any(char::is_whitespace) {
-            return rejected("不能包含空白字符");
+            return rejected("core.toolchain.name.space");
         }
         Ok(self.command(&["toolchain", "install", name]))
     }

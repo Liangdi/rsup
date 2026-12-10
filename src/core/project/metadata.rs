@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 use super::{Dependency, Kind, Origin};
+use crate::tr;
 
 /// What a package says of itself in its manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,17 +56,17 @@ const CRATES_IO: [&str; 2] = [
 /// Reads the workspace in cargo's answer to [`ARGS`].
 pub fn parse(output: &str) -> Result<Workspace, String> {
     let value: Value = serde_json::from_str(output)
-        .map_err(|error| format!("无法读取 cargo metadata 的输出：{error}"))?;
+        .map_err(|error| tr!("core.metadata.unreadable", error = error))?;
     let packages = value
         .get("packages")
         .and_then(Value::as_array)
-        .ok_or("cargo metadata 的输出里没有 packages")?;
+        .ok_or_else(|| tr!("core.metadata.no_packages"))?;
     Ok(Workspace {
         root: PathBuf::from(
             value
                 .get("workspace_root")
                 .and_then(Value::as_str)
-                .ok_or("cargo metadata 的输出里没有 workspace_root")?,
+                .ok_or_else(|| tr!("core.metadata.no_workspace_root"))?,
         ),
         default_members: strings(value.get("workspace_default_members")),
         packages: packages.iter().map(member).collect::<Result<_, _>>()?,
@@ -73,10 +74,9 @@ pub fn parse(output: &str) -> Result<Workspace, String> {
 }
 
 fn member(package: &Value) -> Result<Member, String> {
-    let name = owned(package, "name").ok_or("cargo metadata 列出的一个包没有名字")?;
+    let name = owned(package, "name").ok_or_else(|| tr!("core.metadata.nameless"))?;
     Ok(Member {
-        id: owned(package, "id")
-            .ok_or_else(|| format!("cargo metadata 列出的包 {name} 没有 id"))?,
+        id: owned(package, "id").ok_or_else(|| tr!("core.metadata.no_id", name = name))?,
         package: Package {
             name,
             version: owned(package, "version").unwrap_or_default(),

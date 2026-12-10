@@ -26,6 +26,7 @@ use super::{
     state::{End, JobProgress, LogLine, Outcome, RustState, format_elapsed},
     widgets::{self, ellipsis, progress_bar},
 };
+use crate::tr;
 
 /// How long a job has to run before the terminal comes up for it. A command that is over before
 /// then is reported by its notification alone, and never takes the page's place.
@@ -203,7 +204,11 @@ impl Render for TerminalView {
                 .gap_1p5()
                 .text_color(end_color(end, &theme))
                 .child(Icon::new(end_icon(end)).xsmall())
-                .child(ellipsis(format!("上次：{heading} · {}", end.label())))
+                .child(ellipsis(tr!(
+                    "terminal.last",
+                    heading = heading,
+                    end = end.label()
+                )))
                 .into_any_element(),
             (None, None) => div().flex_1().into_any_element(),
         };
@@ -221,20 +226,20 @@ impl Render for TerminalView {
                     .small()
                     .text_color(theme.muted_foreground),
             )
-            .child(Label::new("终端"))
+            .child(Label::new(tr!("terminal.title")))
             .child(status)
             .child(
                 Clipboard::new("copy-terminal")
                     .xsmall()
                     .value_fn(move |_, cx| SharedString::from(state.read(cx).terminal_text()))
-                    .tooltip("复制全部输出"),
+                    .tooltip(tr!("terminal.copy")),
             )
             .child(
                 Button::new("clear-terminal")
                     .ghost()
                     .xsmall()
                     .icon(Icon::new(CatalogIcon::Eraser))
-                    .tooltip("清空")
+                    .tooltip(tr!("terminal.clear"))
                     .disabled(shown == 0)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.update(cx, |state, cx| state.clear_log(cx))
@@ -245,7 +250,7 @@ impl Render for TerminalView {
                     Button::new("terminal-cancel")
                         .small()
                         .outline()
-                        .label("取消")
+                        .label(tr!("common.cancel"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.update(cx, |state, cx| state.cancel_job(cx))
                         })),
@@ -256,7 +261,7 @@ impl Render for TerminalView {
                     .ghost()
                     .xsmall()
                     .icon(Icon::new(IconName::ChevronDown))
-                    .tooltip("收起终端")
+                    .tooltip(tr!("terminal.hide"))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle(cx))),
             );
 
@@ -294,10 +299,7 @@ impl Render for TerminalView {
                 .text_xs()
                 .line_height(LINE_HEIGHT)
                 .when(shown == 0, |this| {
-                    this.child(widgets::centered(
-                        "还没有输出：安装、更新或卸载时，命令的输出会实时显示在这里。",
-                        cx,
-                    ))
+                    this.child(widgets::centered(tr!("terminal.empty"), cx))
                 })
                 .when(shown > 0, |this| {
                     this.child(lines).vertical_scrollbar(&self.lines)
@@ -316,7 +318,7 @@ impl Render for TerminalView {
                                     .secondary()
                                     .xsmall()
                                     .icon(Icon::new(IconName::ArrowDown))
-                                    .label("回到最新")
+                                    .label(tr!("terminal.latest"))
                                     .on_click(cx.listener(|this, _, _, cx| this.follow_end(cx))),
                             ),
                     )
@@ -340,17 +342,17 @@ fn how_far(progress: &JobProgress, cx: &App) -> AnyElement {
         .gap_1p5()
         .child(progress_bar("job-progress", progress.overall(), 96.))
         .when(progress.total > 1, |this| {
-            this.child(
-                div()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("{}/{}", progress.current(), progress.total)),
-            )
+            this.child(div().text_color(theme.muted_foreground).child(format!(
+                "{}/{}",
+                progress.current(),
+                progress.total
+            )))
         })
         .when(progress.failed > 0, |this| {
             this.child(
                 Tag::danger()
                     .small()
-                    .child(format!("{} 个失败", progress.failed)),
+                    .child(tr!("status.job.failed", count = progress.failed)),
             )
         })
         .into_any_element()

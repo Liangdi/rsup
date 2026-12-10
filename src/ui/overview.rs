@@ -19,6 +19,7 @@ use super::{
     widgets::{self, code, ellipsis, page, page_body, reveal_button, section},
 };
 use crate::core::{self, Dir, Snapshot};
+use crate::tr;
 
 pub struct OverviewPage {
     state: Entity<RustState>,
@@ -71,25 +72,25 @@ fn versions(snapshot: &Snapshot, cx: &App) -> impl IntoElement {
         .gap_3()
         .child(stat(
             "rustup",
-            rustup.map_or_else(|| "未安装".to_string(), |version| version.release.clone()),
+            rustup.map_or_else(|| tr!("common.none"), |version| version.release.clone()),
             match rustup {
                 Some(version) => match (&version.short_hash, &version.commit_date) {
                     (Some(hash), Some(date)) => format!("{hash} · {date}"),
                     (Some(hash), None) => hash.clone(),
                     (None, date) => date.clone().unwrap_or_default(),
                 },
-                None => "没有找到可用的 rustup".to_string(),
+                None => tr!("overview.rustup.missing"),
             },
             cx,
         ))
         .child(stat(
-            "默认 rustc",
+            tr!("overview.compiler.label"),
             compiler.map_or_else(
                 || "—".to_string(),
                 |compiler| compiler.version.release.clone(),
             ),
             primary.map_or_else(
-                || "尚未安装工具链".to_string(),
+                || tr!("overview.compiler.none"),
                 |toolchain| toolchain.name.clone(),
             ),
             cx,
@@ -97,12 +98,12 @@ fn versions(snapshot: &Snapshot, cx: &App) -> impl IntoElement {
         .child(stat(
             "Host Triple",
             snapshot.host_triple.clone().unwrap_or_else(|| "—".into()),
-            "默认工具链的编译目标".to_string(),
+            tr!("overview.triple.note"),
             cx,
         ))
 }
 
-fn stat(caption: &'static str, value: String, note: String, cx: &App) -> impl IntoElement {
+fn stat(caption: impl Into<String>, value: String, note: String, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     v_flex()
         .flex_1()
@@ -115,7 +116,7 @@ fn stat(caption: &'static str, value: String, note: String, cx: &App) -> impl In
             div()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(caption),
+                .child(caption.into()),
         )
         .child(
             div()
@@ -128,16 +129,16 @@ fn stat(caption: &'static str, value: String, note: String, cx: &App) -> impl In
 
 fn directories(snapshot: &Snapshot, cx: &App) -> impl IntoElement {
     section(
-        "核心目录",
+        tr!("overview.directories"),
         DescriptionList::new()
             .label_width(px(170.))
             .item(
-                label(cx, "RUSTUP_HOME", "工具链的安装位置"),
+                label(cx, "RUSTUP_HOME", tr!("overview.rustup_home.purpose")),
                 directory(&snapshot.paths.rustup_home, "rustup-home", cx),
                 3,
             )
             .item(
-                label(cx, "CARGO_HOME", "cargo、全局工具与包缓存"),
+                label(cx, "CARGO_HOME", tr!("overview.cargo_home.purpose")),
                 directory(&snapshot.paths.cargo_home, "cargo-home", cx),
                 3,
             ),
@@ -145,14 +146,14 @@ fn directories(snapshot: &Snapshot, cx: &App) -> impl IntoElement {
 }
 
 /// The left cell of a description-list row: a name above what it holds.
-fn label(cx: &App, name: &'static str, purpose: &'static str) -> AnyElement {
+fn label(cx: &App, name: &'static str, purpose: impl Into<SharedString>) -> AnyElement {
     v_flex()
         .child(name)
         .child(
             div()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child(purpose),
+                .child(purpose.into()),
         )
         .into_any_element()
 }
@@ -164,15 +165,15 @@ fn directory(dir: &Dir, id: &'static str, cx: &App) -> AnyElement {
         .items_center()
         .gap_2()
         .child(Tag::secondary().small().outline().child(if dir.from_env {
-            "环境变量"
+            tr!("overview.from_env")
         } else {
-            "默认路径"
+            tr!("overview.from_home")
         }))
         .child(code(dir.path.display().to_string(), cx))
         .child(
             Clipboard::new(id)
                 .value(dir.path.display().to_string())
-                .tooltip("复制路径"),
+                .tooltip(tr!("common.copy_path")),
         )
         .child(reveal_button(
             SharedString::from(format!("{id}-reveal")),
@@ -183,16 +184,16 @@ fn directory(dir: &Dir, id: &'static str, cx: &App) -> AnyElement {
 
 fn disk_usage(snapshot: &Snapshot, disk: &DiskUsage, cx: &App) -> impl IntoElement {
     section(
-        "磁盘占用",
+        tr!("overview.disk.label"),
         DescriptionList::new()
             .label_width(px(170.))
             .item(
-                label(cx, "RUSTUP_HOME", "工具链体积"),
+                label(cx, "RUSTUP_HOME", tr!("overview.disk.rustup")),
                 size_row(&snapshot.paths.rustup_home.path, disk.rustup_home, cx),
                 3,
             )
             .item(
-                label(cx, "CARGO_HOME", "包缓存体积"),
+                label(cx, "CARGO_HOME", tr!("overview.disk.cargo")),
                 size_row(&snapshot.paths.cargo_home.path, disk.cargo_home, cx),
                 3,
             ),
@@ -203,7 +204,7 @@ fn size_row(path: &Path, size: DirSize, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let size = match size {
         DirSize::Measuring => Skeleton::new().w_16().into_any_element(),
-        DirSize::Missing => "目录不存在".to_string().into_any_element(),
+        DirSize::Missing => tr!("overview.missing_directory").into_any_element(),
         DirSize::Bytes(bytes) => div()
             .font_family(theme.mono_font_family.clone())
             .child(core::env::format_size(bytes))

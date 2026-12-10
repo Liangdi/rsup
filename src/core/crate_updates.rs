@@ -12,6 +12,7 @@ use tokio::{sync::Semaphore, task::JoinSet};
 use url::Url;
 
 use super::{InstalledCrate, config_toml, crates_meta::CrateSource, process::Invocation, registry};
+use crate::tr;
 
 /// The sparse index of crates.io itself, asked about crates.io crates unless the configuration
 /// puts another one in its place.
@@ -104,15 +105,15 @@ pub fn origin(krate: &InstalledCrate, config: Option<&toml::Table>) -> Result<Or
         let Some((name, index)) =
             config.and_then(|config| config_toml::registry_at(config, source))
         else {
-            return Err("Cargo 配置里没有定义它所在的 registry，无法从原处更新".into());
+            return Err(tr!("core.crates.registry.undefined"));
         };
         let Some(address) = index.strip_prefix("sparse+") else {
-            return Err("它所在的 registry 用的不是稀疏索引（sparse），无法查询".into());
+            return Err(tr!("core.crates.registry.not_sparse"));
         };
         (address.to_string(), Some(name.to_string()))
     };
     let Some(path) = index_path(&krate.name) else {
-        return Err(format!("包名 {} 无法在 registry 里查找", krate.name));
+        return Err(tr!("core.crates.lookup", name = krate.name));
     };
     Ok(Origin::Registry {
         index: crate_url(&index, &path)?,
@@ -150,7 +151,7 @@ pub fn check(
             let installed = krate
                 .version
                 .parse()
-                .map_err(|_| format!("已安装的版本号 {} 不是合法的语义化版本", krate.version))?;
+                .map_err(|_| tr!("core.crates.version.invalid", version = krate.version))?;
             Ok(latest(&releases, &installed).map(ToString::to_string))
         });
         match answer {
@@ -183,18 +184,18 @@ pub fn ask_indexes(
         .timeout(TIMEOUT)
         .user_agent(concat!("rsup/", env!("CARGO_PKG_VERSION")));
     if let Some(proxy) = proxy(config) {
-        let parsed =
-            Proxy::all(&proxy).map_err(|error| format!("HTTP 代理 {proxy} 无法使用：{error}"))?;
+        let parsed = Proxy::all(&proxy)
+            .map_err(|error| tr!("core.proxy.invalid", proxy = proxy, error = error))?;
         builder = builder.proxy(parsed);
     }
     let client = builder
         .build()
-        .map_err(|error| format!("无法发起网络请求：{error}"))?;
+        .map_err(|error| tr!("core.request.failed", error = error))?;
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|error| format!("无法发起网络请求：{error}"))?;
+        .map_err(|error| tr!("core.request.failed", error = error))?;
     Ok(runtime.block_on(releases(&client, asks)))
 }
 
@@ -212,7 +213,7 @@ pub fn update(
     host: Option<&str>,
 ) -> Result<Invocation, String> {
     let Origin::Registry { name, .. } = origin(krate, config)? else {
-        return Err(format!("{} 不是从 registry 安装的，无法更新", krate.name));
+        return Err(tr!("core.crates.not_from_registry", name = krate.name));
     };
     let options = &krate.options;
     let mut args = vec![
@@ -312,7 +313,7 @@ fn token_for(
 
 fn index_file(name: &str, index: &str) -> Result<Url, String> {
     let Some(path) = index_path(name) else {
-        return Err(format!("包名 {name} 无法在 registry 里查找"));
+        return Err(tr!("core.crates.lookup", name = name));
     };
     crate_url(index, &path)
 }
@@ -352,7 +353,8 @@ pub fn index_path(name: &str) -> Option<String> {
 /// An index is a directory, so the crate's file sits under it wherever the address ends.
 fn crate_url(index: &str, path: &str) -> Result<Url, String> {
     let index = format!("{}/", index.trim_end_matches('/'));
-    Url::parse(&format!("{index}{path}")).map_err(|_| format!("registry 地址无效：{index}"))
+    Url::parse(&format!("{index}{path}"))
+        .map_err(|_| tr!("core.registry.invalid_url", index = index))
 }
 
 /// One version of a crate as its index lists it.
@@ -452,7 +454,7 @@ async fn releases(client: &Client, asks: &[Ask]) -> Vec<Result<Vec<Release>, Str
     }
     answers
         .into_iter()
-        .map(|answer| answer.unwrap_or_else(|| Err("没有收到 registry 的回答".into())))
+        .map(|answer| answer.unwrap_or_else(|| Err(tr!("core.registry.no_answer"))))
         .collect()
 }
 
@@ -480,12 +482,12 @@ async fn listed(client: &Client, ask: &Ask, needing: &Needing) -> Result<Vec<Rel
     let index = response.text().await.map_err(describe)?;
     if !status.is_success() {
         return Err(match (status.as_u16(), sent) {
-            (404, _) => "registry 里没有这个包".into(),
+            (404, _) => tr!("core.registry.no_package"),
             // Without a token of its own there is nothing more to try; with one, the registry
             // turned it down.
-            (401 | 403, false) => "registry 要求登录，但 Cargo 里没有保存它的 token".into(),
-            (401 | 403, true) => "registry 拒绝了它的 token，可能已失效".into(),
-            _ => format!("registry 回复 {status}"),
+            (401 | 403, false) => tr!("core.registry.needs_login"),
+            (401 | 403, true) => tr!("core.registry.rejected_token"),
+            _ => tr!("core.registry.status", status = status),
         });
     }
     Ok(parse_index(&index))
@@ -501,8 +503,7 @@ async fn request(client: &Client, index: &Url, token: Option<&str>) -> Result<Re
         .get(index.clone())
         .header(ACCEPT, HeaderValue::from_static("text/json"));
     if let Some(token) = token {
-        let token = HeaderValue::from_str(token)
-            .map_err(|_| "保存的 token 里有无法放进请求头的字符".to_string())?;
+        let token = HeaderValue::from_str(token).map_err(|_| tr!("core.registry.token.header"))?;
         request = request.header(AUTHORIZATION, token);
     }
     request.send().await.map_err(describe)
@@ -512,9 +513,9 @@ async fn request(client: &Client, index: &Url, token: Option<&str>) -> Result<Re
 /// is named beside the reason.
 fn describe(error: reqwest::Error) -> String {
     if error.is_timeout() {
-        "请求超时".to_string()
+        tr!("core.request.timeout")
     } else {
-        error.without_url().to_string()
+        tr!("core.request.failed", error = error.without_url())
     }
 }
 

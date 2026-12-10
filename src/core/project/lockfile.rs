@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use toml::Value;
 
 use super::{Dependency, Origin};
+use crate::tr;
 
 /// How cargo names the crates.io index in a lock file, in either of its forms.
 const CRATES_IO: [&str; 2] = [
@@ -43,7 +44,7 @@ impl LockFile {
     /// Reads the lock file at `path`.
     pub fn read(path: &Path) -> Result<Self, String> {
         let content = std::fs::read_to_string(path)
-            .map_err(|error| format!("无法读取 {}：{error}", path.display()))?;
+            .map_err(|error| tr!("core.lock.unreadable", path = path.display(), error = error))?;
         Self::parse(path, &content)
     }
 
@@ -51,7 +52,7 @@ impl LockFile {
     pub fn parse(path: &Path, content: &str) -> Result<Self, String> {
         let table: toml::Table = content
             .parse()
-            .map_err(|error| format!("Cargo.lock 不是合法的 TOML：{error}"))?;
+            .map_err(|error: toml::de::Error| tr!("core.lock.invalid", error = error))?;
         let packages = table
             .get("package")
             .and_then(Value::as_array)
@@ -130,8 +131,8 @@ fn locked(package: &Value) -> Result<Locked, String> {
             .filter(|text| !text.is_empty())
             .map(str::to_string)
     };
-    let name = text("name").ok_or("Cargo.lock 里有不带名字的包")?;
-    let version = text("version").ok_or_else(|| format!("Cargo.lock 里的 {name} 没有版本号"))?;
+    let name = text("name").ok_or_else(|| tr!("core.lock.nameless"))?;
+    let version = text("version").ok_or_else(|| tr!("core.lock.no_version", name = name))?;
     Ok(Locked {
         name,
         version,

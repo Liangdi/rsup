@@ -39,6 +39,7 @@ use crate::core::{
         tree::{self, Entry},
     },
 };
+use crate::tr;
 
 /// What the page shows of the project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,7 +87,8 @@ impl ProjectPage {
     pub fn new(state: &Entity<RustState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let page = cx.entity();
         let tree = cx.new(|cx| TreeState::new(cx));
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("筛选包"));
+        let filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr!("project.filter.placeholder")));
         let mut this = Self {
             state: state.clone(),
             tab: Tab::Dependencies,
@@ -126,15 +128,20 @@ impl ProjectPage {
                 }
                 cx.notify();
             }));
-        this.subscriptions.push(
-            cx.subscribe(&this.filter, |this, _, event: &InputEvent, cx| {
+        this.watch_filter(cx);
+        this.sync(cx);
+        this
+    }
+
+    /// What the filter says as it is typed: the tree shows the rows it matches.
+    fn watch_filter(&mut self, cx: &mut Context<Self>) {
+        self.subscriptions.push(
+            cx.subscribe(&self.filter, |this, _, event: &InputEvent, cx| {
                 if let InputEvent::Change = event {
                     this.sync_tree(cx);
                 }
             }),
         );
-        this.sync(cx);
-        this
     }
 
     /// Copies what the state says of the project into the table and, while it shows, the tree.
@@ -574,7 +581,7 @@ fn facts(project: &Project, toolchain: &ToolchainUse) -> Vec<Fact> {
             facts.push(tipped(
                 "project-rust-version",
                 format!("rust-version {rust_version}"),
-                "项目支持的最旧 rustc",
+                tr!("project.rust_version.tip"),
             ));
         }
         if let Some(license) = &package.license {
@@ -584,7 +591,7 @@ fn facts(project: &Project, toolchain: &ToolchainUse) -> Vec<Fact> {
         facts.push(said("project-workspace", "workspace"));
         facts.push(said(
             "project-members",
-            format!("{} 个成员", project.members.len()),
+            tr!("project.members.label", count = project.members.len()),
         ));
     }
     if toolchain.name.is_empty() {
@@ -594,8 +601,11 @@ fn facts(project: &Project, toolchain: &ToolchainUse) -> Vec<Fact> {
         facts.push(Fact {
             id: "project-toolchain",
             warning: true,
-            text: format!("{} 未安装", toolchain.name),
-            tip: Some("项目要求的工具链没有安装，用默认工具链的 cargo 读取".into()),
+            text: tr!(
+                "project.toolchain.missing.label",
+                toolchain = toolchain.name
+            ),
+            tip: Some(tr!("project.toolchain.missing.tip")),
         });
         return facts;
     }
@@ -611,9 +621,9 @@ fn facts(project: &Project, toolchain: &ToolchainUse) -> Vec<Fact> {
         warning: false,
         text,
         tip: toolchain.chosen_by.as_ref().map(|file| {
-            format!(
-                "由 {} 指定",
-                file.file_name().unwrap_or_default().to_string_lossy()
+            tr!(
+                "project.toolchain.chosen_by",
+                file = file.file_name().unwrap_or_default().to_string_lossy()
             )
         }),
     });
@@ -629,7 +639,7 @@ fn said(id: &'static str, text: impl Into<String>) -> Fact {
     }
 }
 
-fn tipped(id: &'static str, text: impl Into<String>, tip: &str) -> Fact {
+fn tipped(id: &'static str, text: impl Into<String>, tip: impl Into<String>) -> Fact {
     Fact {
         tip: Some(tip.into()),
         ..said(id, text)
@@ -698,6 +708,19 @@ fn tab(icon: CatalogIcon, name: impl Into<SharedString>) -> TabItem {
 }
 
 impl ProjectPage {
+    /// Says the field's placeholder in the language the interface speaks now.
+    pub fn relabel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        widgets::relabel(
+            &mut self.filter,
+            tr!("project.filter.placeholder"),
+            window,
+            cx,
+        );
+        // The field is new, so what it says is listened for on the new one.
+        self.watch_filter(cx);
+        self.sync_tree(cx);
+    }
+
     /// The two ways of looking at the dependencies, and which of them shows.
     fn tabs(&self, project: &Project, cx: &Context<Self>) -> AnyElement {
         let view = cx.entity();
@@ -714,9 +737,12 @@ impl ProjectPage {
                     .selected_index(usize::from(self.tab == Tab::Tree))
                     .child(tab(
                         CatalogIcon::Package,
-                        format!("依赖 {}", project.dependencies.len()),
+                        tr!(
+                            "project.tab.dependencies",
+                            count = project.dependencies.len()
+                        ),
                     ))
-                    .child(tab(CatalogIcon::ListTree, "依赖树"))
+                    .child(tab(CatalogIcon::ListTree, tr!("project.tab.tree")))
                     .on_click(move |at: &usize, _, cx| {
                         view.update(cx, |this, cx| {
                             this.show(
@@ -782,16 +808,16 @@ impl ProjectPage {
                     .border_color(theme.border)
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(format!("直接依赖 {total} 个"))
+                    .child(tr!("project.direct", count = total))
                     .when(members > 1, |this| {
-                        this.child(format!("工作区 {members} 个包"))
+                        this.child(tr!("project.workspace", count = members))
                     })
                     .when(only_outdated, |this| {
-                        this.child(format!("有更新的 {shown} 个"))
+                        this.child(tr!("project.outdated.shown", count = shown))
                     })
                     .child(match &project.lock {
-                        Some(lock) => format!("Cargo.lock 共 {} 个包", lock.len()),
-                        None => "还没有 Cargo.lock：构建一次或点“全部更新”会生成".to_string(),
+                        Some(lock) => tr!("project.lock.total", count = lock.len()),
+                        None => tr!("project.lock.none"),
                     }),
             )
             .into_any_element()
@@ -816,8 +842,8 @@ impl ProjectPage {
             Loadable::Loaded(tree) if tree.entries.is_empty() => (
                 widgets::empty_state(
                     CatalogIcon::ListTree,
-                    "项目没有依赖",
-                    "在 Cargo.toml 的 [dependencies] 里写的包会显示在这里。",
+                    tr!("project.tree.empty.title"),
+                    tr!("project.tree.empty.body"),
                 )
                 .into_any_element(),
                 None,
@@ -841,9 +867,13 @@ impl ProjectPage {
                         .collect();
                     packages.sort_unstable();
                     packages.dedup();
-                    format!("匹配 {} 个包", packages.len())
+                    tr!("project.tree.matched", count = packages.len())
                 } else {
-                    format!("共 {} 个包，{} 行", tree.packages, tree.entries.len())
+                    tr!(
+                        "project.tree.total",
+                        packages = tree.packages,
+                        lines = tree.entries.len()
+                    )
                 };
                 (body.into_any_element(), Some(count))
             }
@@ -882,9 +912,9 @@ impl ProjectPage {
             .pb_2()
             .child(
                 Checkbox::new("tree-with-dev")
-                    .label("含开发依赖")
+                    .label(tr!("project.tree.with_dev.label"))
                     .checked(self.with_dev)
-                    .tooltip("把 [dev-dependencies] 也画进树里")
+                    .tooltip(tr!("project.tree.with_dev.tip"))
                     .on_click(move |checked: &bool, _, cx| {
                         let with_dev = *checked;
                         view.update(cx, |this, cx| {
@@ -905,14 +935,14 @@ impl ProjectPage {
                 Button::new("tree-expand-all")
                     .ghost()
                     .small()
-                    .label("全部展开")
+                    .label(tr!("project.tree.expand_all"))
                     .on_click(cx.listener(|this, _, _, cx| this.expand_everything(cx))),
             )
             .child(
                 Button::new("tree-collapse-all")
                     .ghost()
                     .small()
-                    .label("全部折叠")
+                    .label(tr!("project.tree.collapse_all"))
                     .on_click(cx.listener(|this, _, _, cx| this.collapse_everything(cx))),
             )
             .into_any_element()
@@ -1037,13 +1067,13 @@ fn toolbar(
         Some(Loadable::Loading) => lines.push(widgets::note(
             Spinner::new().xsmall(),
             Tone::Muted,
-            "正在检查更新…",
+            tr!("project.check.loading"),
             cx,
         )),
         Some(Loadable::Failed(message)) => lines.push(widgets::note(
             Icon::new(IconName::CircleAlert).small(),
             Tone::Danger,
-            format!("检查更新失败：{message}"),
+            tr!("project.check.failed", message = message),
             cx,
         )),
         Some(Loadable::Loaded(found)) => lines.extend(
@@ -1068,9 +1098,9 @@ fn toolbar(
                 .child(
                     Button::new("check-dependency-updates")
                         .small()
-                        .label("检查更新")
+                        .label(tr!("project.check.label"))
                         .loading(checking)
-                        .tooltip("向 registry 查询这些依赖的最新版本")
+                        .tooltip(tr!("project.check.tip"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state
                                 .update(cx, |state, cx| state.check_dependency_updates(cx))
@@ -1080,12 +1110,11 @@ fn toolbar(
                     this.child(
                         Button::new("update-picked")
                             .small()
-                            .label(format!("更新所选（{picked}）"))
+                            .label(tr!("project.picked.update", count = picked))
                             .disabled(busy)
-                            .tooltip("逐个执行 cargo update -p，中途可以取消；其中一个失败，其余的照常更新")
+                            .tooltip(tr!("project.picked.tip"))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                let picked: Vec<String> =
-                                    this.picked.iter().cloned().collect();
+                                let picked: Vec<String> = this.picked.iter().cloned().collect();
                                 this.state.update(cx, |state, cx| {
                                     state.update_dependencies(Some(&picked), cx)
                                 })
@@ -1096,9 +1125,9 @@ fn toolbar(
                     Button::new("update-dependencies")
                         .small()
                         .outline()
-                        .label("全部更新")
+                        .label(tr!("project.update_all.label"))
                         .disabled(busy)
-                        .tooltip("执行 cargo update：把 Cargo.lock 里的全部依赖（含间接依赖）更新到版本要求允许的最新版本")
+                        .tooltip(tr!("project.update_all.tip"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state
                                 .update(cx, |state, cx| state.update_every_dependency(cx))
@@ -1106,27 +1135,22 @@ fn toolbar(
                 )
                 .child({
                     let page = cx.entity();
-                    h_flex()
-                        .h(px(24.))
-                        .items_center()
-                        .child(
-                            Checkbox::new("only-outdated-dependencies")
-                                .small()
-                                .label("只显示有更新的")
-                                .checked(only_outdated)
-                                .disabled(!known)
-                                .tooltip(if known {
-                                    "只把有新版本的依赖留在列表里，包括版本要求之外的新版本"
-                                } else {
-                                    "检查更新之后，才知道哪些依赖有新版本"
-                                })
-                                .on_click(move |only: &bool, _, cx| {
-                                    let only = *only;
-                                    page.update(cx, |this, cx| {
-                                        this.toggle_only_outdated(only, cx)
-                                    })
-                                }),
-                        )
+                    h_flex().h(px(24.)).items_center().child(
+                        Checkbox::new("only-outdated-dependencies")
+                            .small()
+                            .label(tr!("project.only_outdated.label"))
+                            .checked(only_outdated)
+                            .disabled(!known)
+                            .tooltip(if known {
+                                tr!("project.only_outdated.tip")
+                            } else {
+                                tr!("project.only_outdated.unknown")
+                            })
+                            .on_click(move |only: &bool, _, cx| {
+                                let only = *only;
+                                page.update(cx, |this, cx| this.toggle_only_outdated(only, cx))
+                            }),
+                    )
                 })
                 .child(div().flex_1().min_w_0().child(first)),
         )
@@ -1151,9 +1175,9 @@ fn check_notes(found: &DependencyUpdates, outdated: usize) -> Vec<(Tone, String)
     let answered = found.checked.saturating_sub(found.failed.len());
     if answered > 0 {
         let mut text = if outdated == 0 {
-            format!("上次检查：{answered} 个依赖都已是最新")
+            tr!("project.checked.all_current", count = answered)
         } else {
-            format!("上次检查：{outdated} 个依赖可以更新")
+            tr!("project.checked.outdated", count = outdated)
         };
         // A dependency from a git repository or a local directory has no registry to be asked
         // about.
@@ -1163,29 +1187,23 @@ fn check_notes(found: &DependencyUpdates, outdated: usize) -> Vec<(Tone, String)
             .filter(|found| found.latest.is_some())
             .count();
         if behind > 0 {
-            text.push_str(&format!("，{behind} 个有版本要求之外的更新"));
+            text.push_str(&tr!("project.checked.beyond", count = behind));
         }
         if found.skipped > 0 {
-            text.push_str(&format!(
-                "（另有 {} 个来自 git 或本地目录，不参与检查）",
-                found.skipped
-            ));
+            text.push_str(&tr!("project.checked.skipped", count = found.skipped));
         }
         lines.push((Tone::Muted, text));
     } else if found.failed.is_empty() {
-        lines.push((
-            Tone::Muted,
-            "没有可以检查的依赖：只有来自 registry 的依赖能查到新版本".to_string(),
-        ));
+        lines.push((Tone::Muted, tr!("project.checked.nothing")));
     }
     if !found.failed.is_empty() {
         let names = found
             .failed
             .iter()
-            .map(|(name, reason)| format!("{name}（{reason}）"))
+            .map(|(name, reason)| tr!("project.check.reason", name = name, reason = reason))
             .collect::<Vec<_>>()
-            .join("、");
-        lines.push((Tone::Danger, format!("无法检查：{names}")));
+            .join(&tr!("common.enumeration_separator"));
+        lines.push((Tone::Danger, tr!("project.checked.failed", names = names)));
     }
     lines
 }
@@ -1264,14 +1282,16 @@ impl TableDelegate for DependenciesDelegate {
             0 => Column::new("pick", "")
                 .width(px(PICK_WIDTH))
                 .selectable(false),
-            1 => Column::new("name", "名称").width(px(self.name_width.max(MIN_NAME_WIDTH))),
-            2 => Column::new("members", "来自").width(px(MEMBERS_WIDTH)),
-            3 => Column::new("kinds", "用途").width(px(KINDS_WIDTH)),
-            4 => Column::new("origin", "来源").width(px(ORIGIN_WIDTH)),
-            5 => Column::new("requirement", "版本要求").width(px(REQUIREMENT_WIDTH)),
-            6 => Column::new("version", "版本").width(px(VERSION_WIDTH)),
-            7 => Column::new("latest", "最新").width(px(LATEST_WIDTH)),
-            _ => Column::new("actions", "操作").width(px(ACTIONS_WIDTH)),
+            1 => Column::new("name", tr!("project.column.name"))
+                .width(px(self.name_width.max(MIN_NAME_WIDTH))),
+            2 => Column::new("members", tr!("project.column.members")).width(px(MEMBERS_WIDTH)),
+            3 => Column::new("kinds", tr!("project.column.kinds")).width(px(KINDS_WIDTH)),
+            4 => Column::new("origin", tr!("project.column.origin")).width(px(ORIGIN_WIDTH)),
+            5 => Column::new("requirement", tr!("project.column.requirement"))
+                .width(px(REQUIREMENT_WIDTH)),
+            6 => Column::new("version", tr!("project.column.version")).width(px(VERSION_WIDTH)),
+            7 => Column::new("latest", tr!("project.column.latest")).width(px(LATEST_WIDTH)),
+            _ => Column::new("actions", tr!("project.column.actions")).width(px(ACTIONS_WIDTH)),
         }
     }
 
@@ -1298,7 +1318,7 @@ impl TableDelegate for DependenciesDelegate {
             .checked(picked > 0 && picked == outdated)
             .indeterminate(picked > 0 && picked < outdated)
             .disabled(self.busy || outdated == 0)
-            .tooltip("全选或取消全选有新版本的依赖")
+            .tooltip(tr!("project.pick.all.tip"))
             .on_click(move |_, _, cx| page.update(cx, |this, cx| this.toggle_every(cx)))
             .into_any_element()
     }
@@ -1331,10 +1351,10 @@ impl TableDelegate for DependenciesDelegate {
                 .into_any_element(),
             2 => {
                 let several = dependency.members.len() > 1;
-                let tip = format!(
-                    "{} 个包都依赖它：{}",
-                    dependency.members.len(),
-                    members_label(&dependency.members)
+                let tip = tr!(
+                    "project.members.tip",
+                    count = dependency.members.len(),
+                    members = members_label(&dependency.members)
                 );
                 ellipsis(members_label(&dependency.members))
                     .id(format!("members/{row_ix}"))
@@ -1351,7 +1371,7 @@ impl TableDelegate for DependenciesDelegate {
                     .iter()
                     .map(|kind| kind.label())
                     .collect::<Vec<_>>()
-                    .join("、"),
+                    .join(&tr!("common.enumeration_separator")),
             )
             .text_color(theme.muted_foreground)
             .into_any_element(),
@@ -1363,9 +1383,7 @@ impl TableDelegate for DependenciesDelegate {
             6 => version(dependency.locked.as_deref(), row.update.as_deref(), theme),
             7 => match &row.latest {
                 Some(latest) => {
-                    let tip = format!(
-                        "有版本要求之外的更新：要更新到 {latest}，得先改 Cargo.toml 里的版本要求"
-                    );
+                    let tip = tr!("project.latest.tip", latest = latest);
                     div()
                         .id(format!("latest/{}", dependency.name))
                         .test_support()
@@ -1389,7 +1407,7 @@ impl TableDelegate for DependenciesDelegate {
                     .when_some(update, |this, update| {
                         if updating {
                             this.child(Spinner::new().xsmall())
-                                .child(Tag::info().small().child("更新中"))
+                                .child(Tag::info().small().child(tr!("common.updating")))
                         } else {
                             let page = page.clone();
                             let name = name.clone();
@@ -1397,9 +1415,11 @@ impl TableDelegate for DependenciesDelegate {
                                 Button::new(format!("update/{}", name))
                                     .small()
                                     .outline()
-                                    .label("更新")
-                                    .tooltip(format!(
-                                        "执行 cargo update -p {name}，更新到 {update}"
+                                    .label(tr!("common.update"))
+                                    .tooltip(tr!(
+                                        "project.update.tip",
+                                        name = name,
+                                        update = update
                                     ))
                                     .disabled(busy)
                                     .on_click(move |_, _, cx| {
@@ -1419,7 +1439,7 @@ impl TableDelegate for DependenciesDelegate {
         Some(
             match col_ix {
                 0 => match (&row.update, self.picked.contains(&dependency.name)) {
-                    (Some(_), true) => "已勾选".to_string(),
+                    (Some(_), true) => tr!("project.picked.cell"),
                     _ => String::new(),
                 },
                 1 => dependency.name.clone(),
@@ -1429,7 +1449,7 @@ impl TableDelegate for DependenciesDelegate {
                     .iter()
                     .map(|kind| kind.label())
                     .collect::<Vec<_>>()
-                    .join("、"),
+                    .join(&tr!("common.enumeration_separator")),
                 4 => dependency.origin.label(),
                 5 => dependency.requirement.clone(),
                 6 => row.update.as_ref().map_or_else(
@@ -1437,18 +1457,21 @@ impl TableDelegate for DependenciesDelegate {
                         dependency
                             .locked
                             .clone()
-                            .unwrap_or_else(|| "未锁定".to_string())
+                            .unwrap_or_else(|| tr!("project.version.unlocked"))
                     },
                     |update| {
                         format!(
                             "{} → {update}",
-                            dependency.locked.as_deref().unwrap_or("未锁定")
+                            dependency
+                                .locked
+                                .as_deref()
+                                .unwrap_or(&tr!("project.version.unlocked"))
                         )
                     },
                 ),
                 7 => row.latest.clone().unwrap_or_default(),
                 _ => match &row.update {
-                    Some(_) => "更新".to_string(),
+                    Some(_) => tr!("common.update"),
                     None => String::new(),
                 },
             }
@@ -1467,27 +1490,27 @@ impl TableDelegate for DependenciesDelegate {
             if self.checking {
                 return widgets::empty_state(
                     IconName::RefreshCw,
-                    "正在检查更新",
-                    "稍等片刻，正在向 registry 查询最新版本。",
+                    tr!("project.empty.checking.title"),
+                    tr!("project.empty.checking.body"),
                 );
             }
             if !self.checked {
                 return widgets::empty_state(
                     IconName::RefreshCw,
-                    "还没有检查更新",
-                    "点上面的“检查更新”，看看哪些依赖有新版本。",
+                    tr!("project.empty.unchecked.title"),
+                    tr!("project.empty.unchecked.body"),
                 );
             }
             return widgets::empty_state(
                 IconName::CircleCheck,
-                "没有可更新的依赖",
-                "上次检查时，项目依赖的包都已是最新版本。",
+                tr!("project.empty.current.title"),
+                tr!("project.empty.current.body"),
             );
         }
         widgets::empty_state(
             CatalogIcon::Package,
-            "项目没有直接依赖",
-            "在 Cargo.toml 的 [dependencies] 里写的包会显示在这里。",
+            tr!("project.empty.none.title"),
+            tr!("project.tree.empty.body"),
         )
     }
 
@@ -1504,7 +1527,7 @@ fn pick_cell(row: &Row, picked: bool, busy: bool, page: &Entity<ProjectPage>) ->
     Checkbox::new(format!("pick/{}", name))
         .checked(picked)
         .disabled(busy)
-        .accessibility_label(format!("选择 {name}"))
+        .accessibility_label(tr!("project.pick.label", name = name))
         .on_click(move |_, _, cx| page.update(cx, |this, cx| this.toggle_pick(&name, cx)))
         .into_any_element()
 }
@@ -1514,7 +1537,7 @@ fn version(locked: Option<&str>, update: Option<&str>, theme: &Theme) -> AnyElem
     let Some(locked) = locked else {
         return div()
             .text_color(theme.muted_foreground)
-            .child("未锁定")
+            .child(tr!("project.version.unlocked"))
             .into_any_element();
     };
     let Some(update) = update else {

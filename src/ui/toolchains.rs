@@ -24,6 +24,7 @@ use super::{
     widgets::{self, Tone, ellipsis, page, page_body},
 };
 use crate::core::{Toolchain, ToolchainDetails, Update};
+use crate::tr;
 
 pub struct ToolchainsPage {
     state: Entity<RustState>,
@@ -40,32 +41,47 @@ pub struct ToolchainsPage {
 impl ToolchainsPage {
     pub fn new(state: &Entity<RustState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let install = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入要安装的工具链，如 nightly 或 1.85.0")
+            InputState::new(window, cx).placeholder(tr!("toolchains.install.placeholder"))
         });
-        Self {
+        let mut this = Self {
             state: state.clone(),
             expanded: BTreeSet::new(),
-            install: install.clone(),
+            install,
             rejected: None,
-            subscriptions: vec![
-                cx.observe(state, |this, _, cx| this.load_expanded(cx)),
-                cx.subscribe_in(
-                    &install,
-                    window,
-                    |this, _, event: &InputEvent, window, cx| {
-                        match event {
-                            InputEvent::Change => {
-                                // A refused name is judged again once it changes.
-                                this.rejected = None;
-                                cx.notify();
-                            }
-                            InputEvent::PressEnter { .. } => this.install(window, cx),
-                            _ => {}
-                        }
-                    },
-                ),
-            ],
-        }
+            subscriptions: vec![cx.observe(state, |this, _, cx| this.load_expanded(cx))],
+        };
+        this.watch_install(window, cx);
+        this
+    }
+
+    /// What the install field says as it is typed: a name that was refused is judged again, and
+    /// one that is finished is installed.
+    fn watch_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.subscriptions.push(cx.subscribe_in(
+            &self.install,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                // A refused name is judged again once it changes.
+                InputEvent::Change => {
+                    this.rejected = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.install(window, cx),
+                _ => {}
+            },
+        ));
+    }
+
+    /// Says the field's placeholder in the language the interface speaks now.
+    pub fn relabel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        widgets::relabel(
+            &mut self.install,
+            tr!("toolchains.install.placeholder"),
+            window,
+            cx,
+        );
+        // The field is new, so what it says is listened for on the new one.
+        self.watch_install(window, cx);
     }
 
     /// Installs the toolchain whose name is typed, or says here why that name is refused.
@@ -123,8 +139,8 @@ impl ToolchainsPage {
             Err(message) => Err(widgets::failure(message)),
             Ok(toolchains) if toolchains.toolchains.is_empty() => Err(widgets::empty_state(
                 IconName::Cpu,
-                "尚未安装工具链",
-                "在上方输入工具链名称（如 stable 或 nightly）即可安装。",
+                tr!("toolchains.none.title"),
+                tr!("toolchains.none.body"),
             )
             .into_any_element()),
             Ok(toolchains) => Ok(&toolchains.toolchains),
@@ -146,7 +162,7 @@ impl ToolchainsPage {
             .child(
                 Button::new("check-updates")
                     .small()
-                    .label("检查更新")
+                    .label(tr!("toolchains.check"))
                     .disabled(blocked)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state
@@ -158,7 +174,7 @@ impl ToolchainsPage {
                     Button::new("update-all")
                         .small()
                         .outline()
-                        .label(format!("全部更新（{outdated}）"))
+                        .label(tr!("toolchains.update_all", count = outdated))
                         .disabled(blocked)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state
@@ -176,7 +192,7 @@ impl ToolchainsPage {
             .child(
                 Button::new("install-toolchain")
                     .small()
-                    .label("安装")
+                    .label(tr!("toolchains.install.label"))
                     .disabled(blocked)
                     .on_click(cx.listener(|this, _, window, cx| this.install(window, cx))),
             )
@@ -268,7 +284,7 @@ impl ToolchainsPage {
                             .flex_shrink_0()
                             .text_sm()
                             .text_color(theme.muted_foreground)
-                            .child("没有可用的 rustc")
+                            .child(tr!("toolchains.no_rustc"))
                             .into_any_element(),
                     }),
             )
@@ -280,7 +296,7 @@ impl ToolchainsPage {
                 .pl_10()
                 .py_2()
                 .text_color(theme.danger)
-                .child(format!("无法读取组件与编译目标：{message}"))
+                .child(tr!("toolchains.details.failed", message = message))
                 .into_any_element(),
             _ => h_flex()
                 .pl_10()
@@ -288,7 +304,7 @@ impl ToolchainsPage {
                 .gap_2()
                 .text_color(theme.muted_foreground)
                 .child(Spinner::new().xsmall())
-                .child("正在读取组件与编译目标…")
+                .child(tr!("toolchains.details.loading"))
                 .into_any_element(),
         };
 
@@ -385,7 +401,7 @@ fn actions(
             Button::new(format!("set-default/{}", toolchain.name))
                 .small()
                 .outline()
-                .label("设为默认")
+                .label(tr!("toolchains.set_default"))
                 .disabled(busy)
                 .on_click({
                     let view = view.clone();
@@ -400,7 +416,7 @@ fn actions(
                     .items_center()
                     .gap_1()
                     .child(Spinner::new().xsmall())
-                    .child(Tag::info().small().child("更新中")),
+                    .child(Tag::info().small().child(tr!("toolchains.updating"))),
             )
         }
         Updating::Available(version) => {
@@ -409,8 +425,8 @@ fn actions(
                 Button::new(format!("update/{}", toolchain.name))
                     .small()
                     .outline()
-                    .label("更新")
-                    .tooltip(format!("更新到 {version}"))
+                    .label(tr!("toolchains.update"))
+                    .tooltip(tr!("toolchains.update_to", version = version))
                     .disabled(busy)
                     .on_click(move |_, _, cx| view.update(cx, |this, cx| this.update(&target, cx))),
             );
@@ -435,9 +451,12 @@ fn updates_note(updates: &[Update], cx: &App) -> Option<AnyElement> {
         })
         .collect();
     let text = if newer.is_empty() {
-        "上次检查：所有工具链都已是最新".to_string()
+        tr!("toolchains.updates.current")
     } else {
-        format!("上次检查发现可更新：{}", newer.join("，"))
+        tr!(
+            "toolchains.updates.available",
+            list = newer.join(&tr!("common.list_separator"))
+        )
     };
     Some(widgets::note(
         Icon::new(IconName::Info).small(),
@@ -469,21 +488,25 @@ fn details_block(toolchain: &Toolchain, details: &ToolchainDetails, cx: &App) ->
         .pr_3()
         .pb_3()
         .gap_3()
-        .child(tag_list("组件", &details.components, cx))
-        .child(tag_list("编译目标", &details.targets, cx))
+        .child(tag_list(
+            tr!("toolchains.components"),
+            &details.components,
+            cx,
+        ))
+        .child(tag_list(tr!("toolchains.targets"), &details.targets, cx))
         .when(!overrides.is_empty(), |this| {
-            this.child(tag_list("目录覆盖", &overrides, cx))
+            this.child(tag_list(tr!("toolchains.overrides"), &overrides, cx))
         })
         .into_any_element()
 }
 
-fn tag_list(label: &'static str, items: &[String], cx: &App) -> AnyElement {
+fn tag_list(label: impl Into<SharedString>, items: &[String], cx: &App) -> AnyElement {
     let theme = cx.theme();
     let items = if items.is_empty() {
         div()
             .text_sm()
             .text_color(theme.muted_foreground)
-            .child("无")
+            .child(tr!("common.none"))
             .into_any_element()
     } else {
         div()
@@ -504,7 +527,7 @@ fn tag_list(label: &'static str, items: &[String], cx: &App) -> AnyElement {
             div()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(label),
+                .child(label.into()),
         )
         .child(items)
         .into_any_element()
