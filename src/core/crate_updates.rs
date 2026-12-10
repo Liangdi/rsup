@@ -971,6 +971,79 @@ not json\n\
         );
     }
 
+    /// Serves one answer to the first request that comes, and hangs up after.
+    fn serving(response: String) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut asked = [0u8; 2048];
+                _ = stream.read(&mut asked);
+                _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (format!("http://127.0.0.1:{port}/a"), thread)
+    }
+
+    /// Takes the first request that comes and never answers it.
+    fn silent() -> (String, std::thread::JoinHandle<()>) {
+        use std::io::Read as _;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut asked = [0u8; 2048];
+                _ = stream.read(&mut asked);
+                std::thread::sleep(Duration::from_millis(800));
+            }
+        });
+        (format!("http://127.0.0.1:{port}/a"), thread)
+    }
+
+    /// One registry that does not answer in time, and another that cannot be reached at all,
+    /// leave the answers of the rest as they are: a check is only as good as the ones it did get.
+    #[test]
+    fn a_registry_that_times_out_does_not_take_the_others_with_it() {
+        let body = "{\"vers\":\"1.2.0\"}\n";
+        let (answered, answered_thread) = serving(format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        let (silent, silent_thread) = silent();
+        let ask = |at: String| Ask {
+            index: Url::parse(&at).unwrap(),
+            token: None,
+        };
+
+        let client = Client::builder()
+            .timeout(Duration::from_millis(300))
+            .build()
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let answers = runtime.block_on(releases(
+            &client,
+            &[
+                ask(answered),
+                ask(silent),
+                // Nothing listens on port 1.
+                ask("http://127.0.0.1:1/a".into()),
+            ],
+        ));
+
+        assert_eq!(answers[0].as_ref().unwrap(), &versions("1.2.0"));
+        assert_eq!(answers[1].as_ref().unwrap_err(), "请求超时");
+        assert!(answers[2].is_err());
+
+        answered_thread.join().unwrap();
+        silent_thread.join().unwrap();
+    }
+
     /// Asks the registries over the network: `cargo test -- --ignored`.
     #[test]
     #[ignore = "asks the registries over the network"]

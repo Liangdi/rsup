@@ -1,8 +1,9 @@
 mod core;
 mod ui;
 
-// The icons the UI asks for that the component bundle does not carry, `X` among them.
-gpui_kit::assets::icon_assets!(PageIcons, [KeyRound, ListTree, Package, Trash, X]);
+// The icons the UI asks for that the component bundle does not carry, `X` and `Eraser` among
+// them: an icon served by nothing is drawn as nothing at all, with no sign that it is missing.
+gpui_kit::assets::icon_assets!(PageIcons, [Eraser, KeyRound, ListTree, Package, Trash, X]);
 
 /// The icons of the pages: those few, then the component's own.
 struct AppAssets;
@@ -61,6 +62,7 @@ mod tests {
     #[test]
     fn the_icons_the_bundle_does_not_carry_are_the_app_s_own() {
         for icon in [
+            IconName::Eraser,
             IconName::KeyRound,
             IconName::ListTree,
             IconName::Package,

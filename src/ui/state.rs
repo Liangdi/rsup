@@ -334,6 +334,12 @@ pub struct JobProgress {
 }
 
 impl JobProgress {
+    /// Which of its commands the job is on, the one running now counted: the number the title
+    /// counts by, so that no two places say a different one of how far it has got.
+    pub fn current(&self) -> usize {
+        (self.done + 1).min(self.total)
+    }
+
     /// How far the job has got over all, in percent, for the bar that shows it. The command
     /// running now counts for as much of one command as it has done. `None` while nothing can be
     /// counted yet, which the bar shows by keeping on the move.
@@ -385,18 +391,19 @@ pub struct Job {
 }
 
 impl Job {
-    /// What is being done, for the status bar: `正在更新工具链 stable`, or `正在更新全局包（2/3）`
-    /// once there is more than one command.
+    /// What is being done, for the status bar: `正在更新工具链 stable`, or, once there is more
+    /// than one command, the name of the batch, the crate it is on now, and which of them that is:
+    /// `正在更新全局包 ripgrep（2/3）`. The name of the batch alone would leave the one thing worth
+    /// knowing unsaid: which crate is being updated.
     pub fn title(&self) -> String {
         if self.finished == 0 && self.steps.is_empty() {
-            format!("正在{}", self.step.heading)
-        } else {
-            format!(
-                "正在{}（{}/{}）",
-                self.subject,
-                self.finished + 1,
-                self.step_count()
-            )
+            return format!("正在{}", self.step.heading);
+        }
+        let total = self.step_count();
+        let which = format!("（{}/{}）", (self.finished + 1).min(total), total);
+        match self.step.target.as_deref() {
+            Some(target) => format!("正在{} {}{}", self.subject, target, which),
+            None => format!("正在{}{}", self.subject, which),
         }
     }
 
@@ -1612,10 +1619,27 @@ impl RustState {
         let worked = job.finished - job.failed.len();
         let mut done = job.done.clone();
         match job.after {
-            // `rustup check` says what it found only when it worked.
-            After::Updates if job.failed.is_empty() => {
-                self.updates = core::toolchain::parse_check(&job.output.join("\n"));
-                done = summarise_updates(&self.updates);
+            // `rustup check` says what it found only when it worked, and as far as it got when it
+            // did not: a toolchain it could not reach stops it, and the ones it reached before
+            // that are worth keeping rather than throwing away with it.
+            After::Updates => {
+                let found = core::toolchain::parse_check(&job.output.join("\n"));
+                if job.failed.is_empty() {
+                    self.updates = found;
+                    done = summarise_updates(&self.updates);
+                } else if !found.is_empty() {
+                    for update in found {
+                        match self
+                            .updates
+                            .iter_mut()
+                            .find(|known| known.toolchain == update.toolchain)
+                        {
+                            Some(known) => *known = update,
+                            None => self.updates.push(update),
+                        }
+                    }
+                    done = summarise_updates(&self.updates);
+                }
             }
             // A command that was cancelled, or that did not work, may already have changed part
             // of the installation.
@@ -2111,7 +2135,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         let report = report.expect("the job to run");
-        assert_eq!(report.title, "正在更新全局包（1/2）");
+        assert_eq!(report.title, "正在更新全局包 a（1/2）");
+        // The number beside the bar is the one the title counts by, not the one already done:
+        // either alone would read as 1 of 2 here, and both together must not disagree.
+        assert_eq!(report.current(), 1);
         assert_eq!((report.done, report.total, report.failed), (0, 2, 0));
         assert_eq!(report.phase.as_deref(), Some("编译中 · 2 个"));
 
@@ -2151,7 +2178,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         let report = report.expect("the job to run");
-        assert_eq!(report.title, "正在更新全局包（2/2）");
+        assert_eq!(report.title, "正在更新全局包 b（2/2）");
+        assert_eq!(report.current(), 2);
         assert_eq!((report.done, report.total, report.failed), (1, 2, 1));
         assert_eq!(report.phase, None);
 
@@ -2625,7 +2653,7 @@ mod tests {
         assert_eq!(
             state.read_with(cx, |state, _| plan(state)),
             (
-                "正在更新全局包（1/2）".into(),
+                "正在更新全局包 ripgrep（1/2）".into(),
                 Some("ripgrep".into()),
                 vec![("更新 just 1.5.11 → 1.59.0".into(), Some("just".into()))],
             )
@@ -2636,7 +2664,7 @@ mod tests {
         assert_eq!(
             state.read_with(cx, |state, _| plan(state)),
             (
-                "正在更新全局包（1/3）".into(),
+                "正在更新全局包 ripgrep（1/3）".into(),
                 Some("ripgrep".into()),
                 vec![
                     ("更新 just 1.5.11 → 1.59.0".into(), Some("just".into())),
@@ -2790,7 +2818,7 @@ mod tests {
         assert_eq!(
             state.read_with(cx, |state, _| plan(state)),
             (
-                "正在更新依赖（1/2）".into(),
+                "正在更新依赖 anyhow（1/2）".into(),
                 Some("anyhow".into()),
                 vec![("更新 serde 1.0.200 → 1.0.229".into(), Some("serde".into()))]
             )
@@ -2811,7 +2839,7 @@ mod tests {
         assert_eq!(
             asked(cx, None).read_with(cx, |state, _| plan(state)),
             (
-                "正在更新依赖（1/2）".into(),
+                "正在更新依赖 anyhow（1/2）".into(),
                 Some("anyhow".into()),
                 vec![("更新 serde 1.0.200 → 1.0.229".into(), Some("serde".into()))]
             )
@@ -2855,5 +2883,65 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&home).expect("to remove the fake toolchain");
+    }
+
+    /// `rustup check` asks about one toolchain after another, and stops at the first it cannot
+    /// reach: whatever it said of the ones before that is still worth keeping, rather than lost
+    /// with the ones it never got to.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_check_that_stops_at_a_toolchain_keeps_what_it_said_of_the_ones_before_it(
+        cx: &mut TestAppContext,
+    ) {
+        let (state, events) = watched(cx);
+        state.update(cx, |state, cx| {
+            // What the check before this one said of a toolchain this one never reaches.
+            state.updates = vec![Update {
+                toolchain: "beta".into(),
+                version: None,
+            }];
+            state.run(
+                Task::one(
+                    "检查工具链更新".into(),
+                    String::new(),
+                    After::Updates,
+                    Invocation::new(
+                        "sh",
+                        &[
+                            "-c",
+                            "printf 'stable-x86_64-unknown-linux-gnu - update available: 1.85.0 -> 1.86.0\nnightly-x86_64-unknown-linux-gnu - up to date: 1.88.0\nerror: could not download file\n'; exit 1",
+                        ],
+                    ),
+                ),
+                CHECK_SUCCESS_CODES,
+                cx,
+            );
+        });
+        let_job_end(cx, &state);
+
+        state.read_with(cx, |state, _| {
+            assert_eq!(
+                state.updates,
+                [
+                    Update {
+                        toolchain: "beta".into(),
+                        version: None,
+                    },
+                    Update {
+                        toolchain: "stable-x86_64-unknown-linux-gnu".into(),
+                        version: Some("1.86.0".into()),
+                    },
+                    Update {
+                        toolchain: "nightly-x86_64-unknown-linux-gnu".into(),
+                        version: None,
+                    },
+                ]
+            );
+        });
+        // The toolchain it could not reach is still said to have stopped the check.
+        assert!(matches!(
+            events.read_with(cx, |events, _| events.last().cloned()),
+            Some(Event::JobEnded(Outcome::Failed { .. }))
+        ));
     }
 }

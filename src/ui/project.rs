@@ -1146,9 +1146,12 @@ fn mark(tone: Tone) -> AnyElement {
 /// and what could not be found out.
 fn check_notes(found: &DependencyUpdates, outdated: usize) -> Vec<(Tone, String)> {
     let mut lines = Vec::new();
-    if found.checked > 0 {
+    // The dependencies that were asked about and answered: the ones that could not be asked are
+    // said below, and are not among the ones that are up to date.
+    let answered = found.checked.saturating_sub(found.failed.len());
+    if answered > 0 {
         let mut text = if outdated == 0 {
-            format!("上次检查：{} 个依赖都已是最新", found.checked)
+            format!("上次检查：{answered} 个依赖都已是最新")
         } else {
             format!("上次检查：{outdated} 个依赖可以更新")
         };
@@ -1880,7 +1883,7 @@ mod tests {
                     .job()
                     .map(|job| (job.title(), job.target().map(str::to_string)))
             }),
-            Some(("正在更新依赖（1/2）".into(), Some("anyhow".into())))
+            Some(("正在更新依赖 anyhow（1/2）".into(), Some("anyhow".into())))
         );
 
         std::fs::remove_dir_all(&home).expect("to remove the fake toolchain");

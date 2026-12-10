@@ -41,6 +41,9 @@ pub struct ConfigPage {
 impl ConfigPage {
     pub fn new(state: &Entity<RustState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| EditorState::new(window, cx).line_number(true));
+        // Cargo's settings are TOML, and the page is often the first place one reads it: keys,
+        // tables and values are painted apart.
+        editor.update(cx, |editor, cx| editor.set_highlighter("toml", cx));
         let mut this = Self {
             state: state.clone(),
             editor: editor.clone(),

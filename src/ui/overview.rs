@@ -107,11 +107,10 @@ fn stat(caption: &'static str, value: String, note: String, cx: &App) -> impl In
     v_flex()
         .flex_1()
         .min_w_0()
-        .gap_1()
+        .gap_1p5()
         .p_4()
-        .rounded(theme.radius)
-        .border_1()
-        .border_color(theme.border)
+        .rounded(theme.radius_lg)
+        .bg(theme.muted)
         .child(
             div()
                 .text_xs()
@@ -120,7 +119,7 @@ fn stat(caption: &'static str, value: String, note: String, cx: &App) -> impl In
         )
         .child(
             div()
-                .text_lg()
+                .text_xl()
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(value),
         )

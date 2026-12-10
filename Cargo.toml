@@ -13,7 +13,8 @@ categories = ["development-tools", "gui"]
 exclude = ["assets/screenshots"]
 
 [dependencies]
-gpui-kit = "0.13.0"
+# The configuration page highlights the TOML it shows.
+gpui-kit = { version = "0.13.0", features = ["tree-sitter-toml"] }
 reqwest = "0.13.5"
 tokio = { version = "1.54.1", features = ["full"] }
 toml = "1.2.3"

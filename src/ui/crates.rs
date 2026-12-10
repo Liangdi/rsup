@@ -401,9 +401,12 @@ fn toolbar(
 /// and what could not be found out.
 fn check_notes(found: &CrateUpdates, outdated: usize, cx: &App) -> Vec<AnyElement> {
     let mut lines = Vec::new();
-    if found.checked > 0 {
+    // The crates that were asked about and answered: the ones that could not be asked are said
+    // below, and are not among the ones that are up to date.
+    let answered = found.checked.saturating_sub(found.failed.len());
+    if answered > 0 {
         let text = if outdated == 0 {
-            format!("上次检查：{} 个包都已是最新", found.checked)
+            format!("上次检查：{answered} 个包都已是最新")
         } else {
             format!("上次检查：{outdated} 个包可以更新")
         };
@@ -990,7 +993,7 @@ mod tests {
                     .job()
                     .map(|job| (job.title(), job.target().map(str::to_string)))
             }),
-            Some(("正在更新全局包（1/2）".into(), Some("ripgrep".into())))
+            Some(("正在更新全局包 ripgrep（1/2）".into(), Some("ripgrep".into())))
         );
         window
             .update(cx, |_, window, cx| {

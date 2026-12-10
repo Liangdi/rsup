@@ -343,7 +343,7 @@ fn how_far(progress: &JobProgress, cx: &App) -> AnyElement {
             this.child(
                 div()
                     .text_color(theme.muted_foreground)
-                    .child(format!("{}/{}", progress.done, progress.total)),
+                    .child(format!("{}/{}", progress.current(), progress.total)),
             )
         })
         .when(progress.failed > 0, |this| {

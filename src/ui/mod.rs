@@ -11,12 +11,12 @@ mod toolchains;
 mod widgets;
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, Context, Decorations, Entity, FontWeight,
+    AnyElement, App, AppContext as _, Bounds, Context, Decorations, ElementId, Entity, FontWeight,
     PathPromptOptions, Pixels, Point, Styled, Subscription, TitlebarOptions, Window, WindowBounds,
     WindowOptions,
     component::{
-        ActiveTheme, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, Theme,
-        ThemeMode, TitleBar, WindowExt,
+        ActiveTheme, Collapsible, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+        Theme, ThemeMode, TitleBar, WindowExt,
         button::{Button, ButtonVariants as _},
         empty::EmptyContent,
         h_flex,
@@ -25,9 +25,12 @@ use gpui_kit::{
         notification::Notification,
         resizable::{resizable_panel, v_resizable},
         scroll::ScrollableElement as _,
-        sidebar::{Sidebar, SidebarMenu, SidebarMenuItem, SidebarToggleButton},
+        sidebar::{
+            Sidebar, SidebarGroup, SidebarItem, SidebarMenu, SidebarMenuItem, SidebarToggleButton,
+        },
         spinner::Spinner,
         status_bar::StatusBar,
+        switch::Switch,
         tag::Tag,
         v_flex,
     },
@@ -71,13 +74,12 @@ enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 6] = [
-        Page::Overview,
-        Page::Project,
-        Page::Toolchains,
-        Page::Crates,
-        Page::Registry,
-        Page::Config,
+    /// The sidebar's sections, top to bottom: the title a group of pages is listed under, and
+    /// the pages in it. The first section is the two pages that have no title over them.
+    const SECTIONS: [(&str, &[Page]); 3] = [
+        ("", &[Page::Overview, Page::Project]),
+        ("环境", &[Page::Toolchains, Page::Crates]),
+        ("源与配置", &[Page::Registry, Page::Config]),
     ];
 
     fn title(self) -> &'static str {
@@ -91,6 +93,18 @@ impl Page {
         }
     }
 
+    /// What the page is for, in a line under its title.
+    fn subtitle(self) -> &'static str {
+        match self {
+            Page::Overview => "本机的 rustup、工具链与目录占用",
+            Page::Project => "这个 Cargo 项目的依赖、版本与依赖树",
+            Page::Toolchains => "rustup 装好的工具链、组件与编译目标",
+            Page::Crates => "cargo install 装好的全局命令",
+            Page::Registry => "crates.io 与私有源的登录 token",
+            Page::Config => "~/.cargo/config.toml 与镜像源",
+        }
+    }
+
     fn icon(self) -> Icon {
         match self {
             Page::Overview => Icon::new(IconName::LayoutDashboard),
@@ -99,6 +113,47 @@ impl Page {
             Page::Crates => Icon::new(IconName::SquareTerminal),
             Page::Registry => Icon::new(gpui_kit::assets::IconName::KeyRound),
             Page::Config => Icon::new(IconName::Settings),
+        }
+    }
+}
+
+/// One row of the sidebar: a section of pages on its own, or a titled group of them.
+///
+/// The sidebar takes one kind of child, and the two are different types; this is the one that
+/// lets a page stand on its own above the groups.
+#[derive(Clone)]
+enum NavItem {
+    // Boxed: a section is rebuilt on every frame, and the two are far from the same size.
+    Menu(Box<SidebarMenu>),
+    Group(Box<SidebarGroup<SidebarMenu>>),
+}
+
+impl Collapsible for NavItem {
+    fn is_collapsed(&self) -> bool {
+        match self {
+            NavItem::Menu(menu) => menu.is_collapsed(),
+            NavItem::Group(group) => group.is_collapsed(),
+        }
+    }
+
+    fn collapsed(self, collapsed: bool) -> Self {
+        match self {
+            NavItem::Menu(menu) => NavItem::Menu(Box::new(menu.collapsed(collapsed))),
+            NavItem::Group(group) => NavItem::Group(Box::new(group.collapsed(collapsed))),
+        }
+    }
+}
+
+impl SidebarItem for NavItem {
+    fn render(
+        self,
+        id: impl Into<ElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> impl IntoElement {
+        match self {
+            NavItem::Menu(menu) => (*menu).render(id, window, cx).into_any_element(),
+            NavItem::Group(group) => (*group).render(id, window, cx).into_any_element(),
         }
     }
 }
@@ -323,23 +378,70 @@ impl Workbench {
                 })
             }
         });
-        let toggle_theme = Button::new("toggle-theme")
-            .ghost()
-            .small()
-            .icon(Icon::new(theme_icon))
-            .when(collapsed, |this| this.tooltip(theme_label))
-            .when(!collapsed, |this| this.label(theme_label))
-            .on_click(cx.listener(|_, _, window, cx| {
-                let mode = if cx.theme().is_dark() {
-                    ThemeMode::Light
-                } else {
-                    ThemeMode::Dark
-                };
-                Theme::change(mode, Some(window), cx);
-            }));
+        // Collapsed, the switch has no room for its label: the icon alone says what it does.
+        let toggle_theme = if collapsed {
+            Button::new("toggle-theme")
+                .ghost()
+                .small()
+                .icon(Icon::new(theme_icon))
+                .tooltip(theme_label)
+                .on_click(cx.listener(|_, _, window, cx| {
+                    let mode = if cx.theme().is_dark() {
+                        ThemeMode::Light
+                    } else {
+                        ThemeMode::Dark
+                    };
+                    Theme::change(mode, Some(window), cx);
+                }))
+                .into_any_element()
+        } else {
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .child(
+                    Icon::new(theme_icon)
+                        .small()
+                        .text_color(cx.theme().sidebar_foreground.opacity(0.8)),
+                )
+                .child(Label::new("深色模式").text_sm())
+                .child(div().flex_1())
+                .child(
+                    Switch::new("toggle-theme")
+                        .small()
+                        .checked(dark)
+                        .accessibility_label(theme_label)
+                        .on_click(|checked: &bool, window, cx| {
+                            let mode = if *checked {
+                                ThemeMode::Dark
+                            } else {
+                                ThemeMode::Light
+                            };
+                            Theme::change(mode, Some(window), cx);
+                        }),
+                )
+                .into_any_element()
+        };
+        let item = |page: Page| {
+            let view = view.clone();
+            SidebarMenuItem::new(page.title())
+                .icon(Icon::new(page.icon()))
+                .active(self.page == page)
+                .on_click(move |_, _, cx| view.update(cx, |this, cx| this.select(page, cx)))
+        };
+        // What you look at, what is installed on the machine, and what decides where packages
+        // come from: the pages read in that order.
+        let sections = Page::SECTIONS.map(|(title, pages)| {
+            let menu = SidebarMenu::new().children(pages.iter().map(|page| item(*page)));
+            if title.is_empty() {
+                NavItem::Menu(Box::new(menu))
+            } else {
+                NavItem::Group(Box::new(SidebarGroup::new(title).children([menu])))
+            }
+        });
 
         Sidebar::new("rsup-sidebar")
-            .w(px(216.))
+            .w(px(224.))
             .collapsible(true)
             .collapsed(collapsed)
             .header(
@@ -351,26 +453,21 @@ impl Workbench {
                     .when(!collapsed, |this| {
                         this.child(
                             v_flex()
-                                .child(Label::new("rsup").font_weight(FontWeight::SEMIBOLD))
+                                .gap_0p5()
+                                .child(
+                                    Label::new("rsup")
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                )
                                 .child(
                                     Label::new("Rust 环境管理")
                                         .text_xs()
-                                        .text_color(cx.theme().muted_foreground),
+                                        .text_color(cx.theme().sidebar_foreground.opacity(0.7)),
                                 ),
                         )
                     }),
             )
-            .child(
-                SidebarMenu::new().children(Page::ALL.into_iter().map(|page| {
-                    SidebarMenuItem::new(page.title())
-                        .icon(Icon::new(page.icon()))
-                        .active(self.page == page)
-                        .on_click({
-                            let view = view.clone();
-                            move |_, _, cx| view.update(cx, |this, cx| this.select(page, cx))
-                        })
-                })),
-            )
+            .children(sections)
             .footer(toggle_theme)
     }
 
@@ -387,17 +484,27 @@ impl Workbench {
 
         h_flex()
             .w_full()
-            .h_12()
+            .h(px(60.))
             .flex_shrink_0()
             .items_center()
             .gap_4()
-            .px_4()
+            .px_5()
             .border_b_1()
             .border_color(cx.theme().border)
             .child(
-                Label::new(title)
-                    .text_base()
-                    .font_weight(FontWeight::MEDIUM),
+                v_flex()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        Label::new(title)
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(
+                        Label::new(self.page.subtitle())
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                    ),
             )
             .child(div().flex_1())
             // What opens and closes is the project, so only its own page offers the two: on the
@@ -511,7 +618,8 @@ impl Workbench {
                 .unwrap_or_else(|| "正在启动…".to_string());
             bar = bar
                 .right(Spinner::new().xsmall())
-                .right(ellipsis(progress.title).max_w(px(220.)))
+                // Wide enough for the name of the batch, the crate it is on, and the count.
+                .right(ellipsis(progress.title).max_w(px(260.)))
                 // How far it has got, as a bar: of the batch, and of the command running now when
                 // that one counts what is left of it.
                 .right(progress_bar("job-progress-bar", overall, 72.))
@@ -933,19 +1041,18 @@ mod tests {
             .unwrap();
     }
 
-    /// The items the sidebar lists, once a frame is drawn, by the names the sidebar gives them:
-    /// `0-0`, `0-1` and so on.
+    /// The pages the sidebar lists, once a frame is drawn, in the order they are in: the names
+    /// the sidebar gives them are the place of the page in its section, under the place of the
+    /// section — `0-0` and `0-1` with no title over them, then `1-0-0` under the first group.
     fn sidebar(window: AnyWindowHandle, cx: &mut TestAppContext) -> Vec<String> {
+        const PATH: [&str; 6] = ["0-0", "0-1", "1-0-0", "1-0-1", "2-0-0", "2-0-1"];
+
         window
             .update(cx, |_, window, cx| {
                 window.render_frame(cx);
-                (0..8)
-                    .filter(|ix| {
-                        window
-                            .try_find(ElementId::Name(format!("0-{ix}").into()))
-                            .is_some()
-                    })
-                    .map(|ix| format!("0-{ix}"))
+                PATH.into_iter()
+                    .filter(|path| window.try_find(ElementId::Name((*path).into())).is_some())
+                    .map(str::to_owned)
                     .collect()
             })
             .unwrap()
@@ -984,7 +1091,7 @@ mod tests {
         // neither, and keeps the room for the search of the packages it lists.
         window
             .update(cx, |_, window, cx| {
-                window.click(ElementId::Name("0-3".into()), cx)
+                window.click(ElementId::Name("1-0-1".into()), cx)
             })
             .unwrap();
         cx.run_until_parked();
@@ -1011,7 +1118,7 @@ mod tests {
         // found at start, and then offers to choose a directory.
         assert_eq!(
             sidebar(window, cx),
-            ["0-0", "0-1", "0-2", "0-3", "0-4", "0-5"]
+            ["0-0", "0-1", "1-0-0", "1-0-1", "2-0-0", "2-0-1"]
         );
         window
             .update(cx, |_, window, cx| {
@@ -1036,7 +1143,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(
             sidebar(window, cx),
-            ["0-0", "0-1", "0-2", "0-3", "0-4", "0-5"]
+            ["0-0", "0-1", "1-0-0", "1-0-1", "2-0-0", "2-0-1"]
         );
         assert_eq!(cx.update(|cx| workbench.read(cx).page), Page::Project);
         window
