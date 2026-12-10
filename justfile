@@ -1,4 +1,4 @@
-	dev:
+dev:
     cargo run
 
 build:
@@ -7,12 +7,12 @@ build:
 release:
     cargo build --release
 
-
+# Bump the version, changelog, commit, tag, push and publish to crates.io (see release.toml).
 release-patch:
-    cargo release patch --no-publish --execute
+    cargo release patch --execute
 
 release-minor:
-    cargo release minor --no-publish --execute
+    cargo release minor --execute
 
 release-major:
-    cargo release major --no-publish --execute
+    cargo release major --execute

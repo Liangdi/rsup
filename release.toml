@@ -1,1 +1,5 @@
+# Publish to crates.io itself. A `~/.cargo/config.toml` that replaces `crates-io` with a mirror
+# makes cargo refuse to publish unless the registry is named, as `--registry crates-io` does.
+registry = "crates-io"
+
 pre-release-hook = ["git", "cliff", "-o", "CHANGELOG.md", "--tag", "{{version}}"]
