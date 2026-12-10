@@ -8,8 +8,8 @@ use gpui_kit::{
     Styled, Subscription, TestSupportExt as _, Window,
     assets::IconName as CatalogIcon,
     component::{
-        ActiveTheme, Disableable as _, Icon, IconName, Sizable as _, Theme,
-        button::{Button, ButtonVariants as _},
+        ActiveTheme, Disableable as _, Icon, IconName, Sizable as _, Theme, WindowExt,
+        button::{Button, ButtonVariant, ButtonVariants as _},
         checkbox::Checkbox,
         h_flex,
         input::{Input, InputEvent, InputState},
@@ -29,13 +29,13 @@ use gpui_kit::{
 };
 
 use super::{
-    state::{Loadable, ProjectState, RustState},
+    state::{Loadable, ProjectState, RustState, Upgrade},
     widgets::{self, Tone, ellipsis},
 };
 use crate::core::{
     Dependency, DependencyUpdates, Project, ToolchainUse,
     project::{
-        Origin,
+        Origin, manifest,
         tree::{self, Entry},
     },
 };
@@ -179,7 +179,7 @@ impl ProjectPage {
             )
         {
             let outdated: BTreeSet<&str> = state
-                .outdated_dependencies()
+                .upgradable_dependencies()
                 .map(|(dependency, _)| dependency.name.as_str())
                 .collect();
             self.picked.retain(|name| outdated.contains(name.as_str()));
@@ -218,7 +218,7 @@ impl ProjectPage {
             picked: self.picked.clone(),
             rows: project
                 .map(|project| {
-                    project
+                    let mut rows: Vec<Row> = project
                         .dependencies
                         .iter()
                         .map(|dependency| {
@@ -239,7 +239,16 @@ impl ProjectPage {
                         .filter(|row| {
                             !self.only_outdated || row.update.is_some() || row.latest.is_some()
                         })
-                        .collect()
+                        .collect();
+                    // What a check found goes first, in the order it was found in the project: the
+                    // ones that can be updated now, then the ones that are only reachable by
+                    // changing the requirement, then the ones that are up to date.
+                    rows.sort_by_key(|row| match (&row.update, &row.latest) {
+                        (Some(_), _) => 0,
+                        (None, Some(_)) => 1,
+                        (None, None) => 2,
+                    });
+                    rows
                 })
                 .unwrap_or_default(),
             total: project.map_or(0, |project| project.dependencies.len()),
@@ -1113,11 +1122,9 @@ fn toolbar(
                             .label(tr!("project.picked.update", count = picked))
                             .disabled(busy)
                             .tooltip(tr!("project.picked.tip"))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 let picked: Vec<String> = this.picked.iter().cloned().collect();
-                                this.state.update(cx, |state, cx| {
-                                    state.update_dependencies(Some(&picked), cx)
-                                })
+                                this.upgrade(&picked, window, cx)
                             })),
                     )
                 })
@@ -1259,11 +1266,12 @@ impl DependenciesDelegate {
         }
     }
 
-    /// The dependencies with a newer version.
+    /// The dependencies with a newer version, whether their requirement admits it or has to be
+    /// changed to reach it.
     fn outdated(&self) -> impl Iterator<Item = &str> + '_ {
         self.rows
             .iter()
-            .filter(|row| row.update.is_some())
+            .filter(|row| row.update.is_some() || row.latest.is_some())
             .map(|row| row.dependency.name.as_str())
     }
 }
@@ -1336,15 +1344,21 @@ impl TableDelegate for DependenciesDelegate {
         let dependency = &row.dependency;
         let theme = cx.theme();
         match col_ix {
-            0 => match (&row.update, dependency.locked.as_ref()) {
-                (Some(_), Some(_)) => pick_cell(
-                    row,
-                    self.picked.contains(&dependency.name),
-                    self.busy,
-                    &self.page,
-                ),
-                _ => div().into_any_element(),
-            },
+            0 => {
+                // A dependency with somewhere to go is picked, whether what takes it there is an
+                // update or an upgrade.
+                let pickable = row.update.is_some() || row.latest.is_some();
+                if pickable {
+                    pick_cell(
+                        row,
+                        self.picked.contains(&dependency.name),
+                        self.busy,
+                        &self.page,
+                    )
+                } else {
+                    div().into_any_element()
+                }
+            }
             1 => div()
                 .font_weight(FontWeight::MEDIUM)
                 .child(dependency.name.clone())
@@ -1383,7 +1397,17 @@ impl TableDelegate for DependenciesDelegate {
             6 => version(dependency.locked.as_deref(), row.update.as_deref(), theme),
             7 => match &row.latest {
                 Some(latest) => {
-                    let tip = tr!("project.latest.tip", latest = latest);
+                    // A requirement that pins what it asks for is worth saying before it is
+                    // written, not only after.
+                    let tip = if manifest::pinned(&dependency.requirement) {
+                        tr!(
+                            "project.latest.pinned.tip",
+                            requirement = dependency.requirement,
+                            latest = latest
+                        )
+                    } else {
+                        tr!("project.latest.tip", latest = latest)
+                    };
                     div()
                         .id(format!("latest/{}", dependency.name))
                         .test_support()
@@ -1397,38 +1421,46 @@ impl TableDelegate for DependenciesDelegate {
             _ => {
                 let page = self.page.clone();
                 let name = dependency.name.clone();
-                let (update, busy) = (row.update.clone(), self.busy);
+                let (update, latest, busy) = (row.update.clone(), row.latest.clone(), self.busy);
                 let updating = self.updating.as_deref() == Some(name.as_str());
-                h_flex()
-                    .w_full()
-                    .justify_end()
-                    .gap_1()
-                    .pr_2()
-                    .when_some(update, |this, update| {
-                        if updating {
-                            this.child(Spinner::new().xsmall())
-                                .child(Tag::info().small().child(tr!("common.updating")))
-                        } else {
-                            let page = page.clone();
-                            let name = name.clone();
-                            this.child(
-                                Button::new(format!("update/{}", name))
-                                    .small()
-                                    .outline()
-                                    .label(tr!("common.update"))
-                                    .tooltip(tr!(
-                                        "project.update.tip",
-                                        name = name,
-                                        update = update
-                                    ))
-                                    .disabled(busy)
-                                    .on_click(move |_, _, cx| {
-                                        page.update(cx, |this, cx| this.update(&name, cx))
-                                    }),
-                            )
-                        }
-                    })
-                    .into_any_element()
+                let mut cell = h_flex().w_full().justify_end().gap_1().pr_2();
+                if updating {
+                    cell = cell
+                        .child(Spinner::new().xsmall())
+                        .child(Tag::info().small().child(tr!("common.updating")));
+                } else if let Some(latest) = latest {
+                    // One button for each row, so an upgrade takes the place of an update: it is
+                    // what reaching the newest version asks for.
+                    let page = page.clone();
+                    let name = name.clone();
+                    cell = cell.child(
+                        Button::new(format!("upgrade/{}", name))
+                            .small()
+                            .outline()
+                            .label(tr!("common.upgrade"))
+                            .tooltip(tr!("project.upgrade.tip", name = name, latest = latest))
+                            .disabled(busy)
+                            .on_click(move |_, window, cx| {
+                                let names = [name.clone()];
+                                page.update(cx, |this, cx| this.upgrade(&names, window, cx))
+                            }),
+                    );
+                } else if let Some(update) = update {
+                    let page = page.clone();
+                    let name = name.clone();
+                    cell = cell.child(
+                        Button::new(format!("update/{}", name))
+                            .small()
+                            .outline()
+                            .label(tr!("common.update"))
+                            .tooltip(tr!("project.update.tip", name = name, update = update))
+                            .disabled(busy)
+                            .on_click(move |_, _, cx| {
+                                page.update(cx, |this, cx| this.update(&name, cx))
+                            }),
+                    );
+                }
+                cell.into_any_element()
             }
         }
     }
@@ -1438,8 +1470,11 @@ impl TableDelegate for DependenciesDelegate {
         let dependency = &row.dependency;
         Some(
             match col_ix {
-                0 => match (&row.update, self.picked.contains(&dependency.name)) {
-                    (Some(_), true) => tr!("project.picked.cell"),
+                0 => match (
+                    row.update.is_some() || row.latest.is_some(),
+                    self.picked.contains(&dependency.name),
+                ) {
+                    (true, true) => tr!("project.picked.cell"),
                     _ => String::new(),
                 },
                 1 => dependency.name.clone(),
@@ -1470,9 +1505,10 @@ impl TableDelegate for DependenciesDelegate {
                     },
                 ),
                 7 => row.latest.clone().unwrap_or_default(),
-                _ => match &row.update {
-                    Some(_) => tr!("common.update"),
-                    None => String::new(),
+                _ => match (&row.latest, &row.update) {
+                    (Some(_), _) => tr!("common.upgrade"),
+                    (None, Some(_)) => tr!("common.update"),
+                    _ => String::new(),
                 },
             }
             .into(),
@@ -1595,6 +1631,95 @@ impl ProjectPage {
         let only = [name.to_string()];
         self.state
             .update(cx, |state, cx| state.update_dependencies(Some(&only), cx));
+    }
+
+    /// Takes the dependencies `names` as far as they go: those the requirement already admits are
+    /// brought up to date, and for the ones it does not, the new requirement is asked about first,
+    /// since writing it changes a manifest and not just the lock file.
+    fn upgrade(&mut self, names: &[String], window: &mut Window, cx: &mut Context<Self>) {
+        let plan = self.state.read(cx).plan_upgrade(names);
+        if let Some((name, message)) = plan.refused.first() {
+            let message = tr!("project.upgrade.cannot", name = name, message = message);
+            self.state.update(cx, |state, cx| state.warn(message, cx));
+        }
+        if plan.items.is_empty() {
+            return;
+        }
+        if !plan.writes_manifests() {
+            self.state
+                .update(cx, |state, cx| state.update_dependencies(Some(names), cx));
+            return;
+        }
+        self.confirm_upgrade(plan, window, cx);
+    }
+
+    /// Asks before the requirements of `plan` are written: what would be written, in which files,
+    /// and that a command that fails puts them back.
+    fn confirm_upgrade(&mut self, plan: Upgrade, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self
+            .state
+            .read(cx)
+            .project
+            .as_ref()
+            .map_or_else(Default::default, |open| open.root.clone());
+        let title = match plan.items.as_slice() {
+            [only] => tr!("project.upgrade.title", name = only.dependency.name),
+            many => tr!("project.upgrade.title_many", count = many.len()),
+        };
+        let mut lines = Vec::with_capacity(plan.items.len());
+        let mut pinned = Vec::new();
+        for item in &plan.items {
+            lines.push(match &item.requirement {
+                Some((before, after)) => tr!(
+                    "project.upgrade.line",
+                    name = item.dependency.name,
+                    before = before,
+                    after = after
+                ),
+                None => tr!(
+                    "project.upgrade.update_line",
+                    name = item.dependency.name,
+                    locked = item.dependency.locked.clone().unwrap_or_default(),
+                    target = item.target
+                ),
+            });
+            if item.pinned {
+                pinned.push(tr!(
+                    "project.upgrade.pinned",
+                    name = item.dependency.name,
+                    requirement = item
+                        .requirement
+                        .as_ref()
+                        .map(|(before, _)| before.clone())
+                        .unwrap_or_else(|| item.dependency.requirement.clone())
+                ));
+            }
+        }
+        let files = plan
+            .manifests(&root)
+            .join(&tr!("common.enumeration_separator"));
+        let state = self.state.clone();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (state, plan, files) = (state.clone(), plan.clone(), files.clone());
+            alert
+                .confirm()
+                .title(title.clone())
+                .description(
+                    v_flex()
+                        .gap_2()
+                        .child(tr!("project.upgrade.body"))
+                        .child(v_flex().gap_1().children(lines.clone()))
+                        .children(pinned.clone())
+                        .child(tr!("project.upgrade.write", files = files)),
+                )
+                .ok_text(tr!("common.upgrade"))
+                .ok_variant(ButtonVariant::Warning)
+                .cancel_text(tr!("common.cancel"))
+                .on_ok(move |_, _, cx| {
+                    state.update(cx, |state, cx| state.upgrade(plan.clone(), cx));
+                    true
+                })
+        });
     }
 }
 
@@ -1780,11 +1905,12 @@ mod tests {
         let (window, page, state, home) = open(cx);
         cx.run_until_parked();
 
-        // Every dependency shows until it is asked for otherwise; anyhow and serde have newer
-        // versions, serde one outside what the project asks for as well.
+        // Every dependency shows until it is asked for otherwise, the ones that can be updated
+        // first; anyhow and serde have newer versions, serde one outside what the project asks for
+        // as well.
         assert_eq!(
             rows(&page, cx),
-            ["anyhow", "pathdep", "serde", "tool", "old"]
+            ["anyhow", "serde", "pathdep", "tool", "old"]
         );
         window
             .update(cx, |_, window, _| {
@@ -1812,7 +1938,7 @@ mod tests {
         click(window, cx, "only-outdated-dependencies");
         assert_eq!(
             rows(&page, cx),
-            ["anyhow", "pathdep", "serde", "tool", "old"]
+            ["anyhow", "serde", "pathdep", "tool", "old"]
         );
 
         // Which dependencies have a newer version is not known until the registries were asked,
@@ -1835,6 +1961,8 @@ mod tests {
             })
             .unwrap();
         click(window, cx, "only-outdated-dependencies");
+        // Nothing is known about any of them any more, so they are back in the order the project
+        // lists them.
         assert_eq!(
             rows(&page, cx),
             ["anyhow", "pathdep", "serde", "tool", "old"]
@@ -1919,7 +2047,8 @@ mod tests {
         let (window, _page, state, home) = open(cx);
         cx.run_until_parked();
 
-        click(window, cx, "update/serde");
+        // A dependency whose newer version the requirement admits is updated without asking.
+        click(window, cx, "update/anyhow");
 
         assert_eq!(
             cx.update(|cx| {
@@ -1932,9 +2061,73 @@ mod tests {
                 })
             }),
             Some((
-                "正在更新 serde 1.0.200 → 1.0.229".into(),
-                Some("serde".into()),
-                vec!["update".to_string(), "-p".to_string(), "serde".to_string()]
+                "正在更新 anyhow 1.0.100 → 1.0.105".into(),
+                Some("anyhow".into()),
+                vec!["update".to_string(), "-p".to_string(), "anyhow".to_string()]
+            ))
+        );
+
+        std::fs::remove_dir_all(&home).expect("to remove the fake toolchain");
+    }
+
+    /// A dependency whose newest version is beyond what its requirement asks for is upgraded only
+    /// once the dialog is agreed with: the manifest is written then, and cargo is asked for the
+    /// package by name, since the version it held is no longer one the requirement admits.
+    #[gpui_kit::test]
+    #[cfg(unix)]
+    fn an_upgrade_asks_first_and_writes_the_requirement(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _page, state, home) = open(cx);
+        cx.run_until_parked();
+
+        // A manifest of its own for the requirement to be written in.
+        let dir = home.join("work").join("app");
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("Cargo.toml");
+        let before = "[package]\nname = \"app\"\n\n[dependencies]\nserde = \"1.0\"\n";
+        std::fs::write(&manifest, before).unwrap();
+        state.update(cx, |state, cx| {
+            if let Some(open) = state.project.as_mut() {
+                open.root = dir.clone();
+                if let Loadable::Loaded(info) = &mut open.info
+                    && let Ok(project) = info.project.as_mut()
+                {
+                    project.root = dir.clone();
+                    project.workspace_root = dir.clone();
+                    for member in &mut project.members {
+                        member.manifest = manifest.clone();
+                    }
+                }
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // Nothing is written until the dialog is agreed with.
+        click(window, cx, "upgrade/serde");
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.try_find("ok").is_some());
+            })
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
+        assert!(!cx.update(|cx| state.read(cx).job().is_some()));
+
+        // Agreeing with it writes the requirement, and then asks cargo for the package by name.
+        click(window, cx, "ok");
+        assert_eq!(
+            std::fs::read_to_string(&manifest).unwrap(),
+            "[package]\nname = \"app\"\n\n[dependencies]\nserde = \"2.0\"\n"
+        );
+        assert_eq!(
+            cx.update(|cx| state
+                .read(cx)
+                .job()
+                .map(|job| (job.title(), job.command().args.clone()))),
+            Some((
+                "正在升级 serde 的版本要求 1.0 → 2.0（2.0.1）".into(),
+                vec!["update".to_string(), "-p".to_string(), "serde".to_string()],
             ))
         );
 
@@ -1956,7 +2149,7 @@ mod tests {
                 let table = window.find("table").bounds();
                 assert_eq!(table.size.width, px(PAGE_WIDTH));
                 // The last column's buttons end inside the border the table draws.
-                let last = window.find("update/serde").bounds();
+                let last = window.find("upgrade/serde").bounds();
                 assert!(last.right() <= table.right() - px(8.));
                 assert!(last.left() > table.right() - px(ACTIONS_WIDTH));
             })
@@ -2416,7 +2609,7 @@ mod tests {
                 .map(|(tone, text)| (tone, text as String))
                 .collect::<Vec<_>>()
         };
-        let behind = "，1 个有版本要求之外的更新（另有 1 个来自 git 或本地目录，不参与检查）";
+        let behind = "，1 个要改版本要求才能升级（另有 1 个来自 git 或本地目录，不参与检查）";
         assert_eq!(
             note(&found, 2),
             [(Tone::Muted, format!("上次检查：2 个依赖可以更新{behind}"))]

@@ -131,6 +131,57 @@ enum After {
     Updates,
     /// Reads the open project again: its lock file just changed.
     ReloadProject,
+    /// Reads the open project again, and puts its manifests back when a command did not work.
+    Upgrade,
+}
+
+/// What an upgrade of one or more dependencies would do: which of them go past what their
+/// requirement admits, and what writing the new requirement changes in the manifests.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Upgrade {
+    pub items: Vec<UpgradeItem>,
+    pub changes: Vec<project::manifest::Change>,
+    /// The dependencies whose requirement cannot be written, and why: they stay as they are, and
+    /// the rest of the upgrade still goes ahead.
+    pub refused: Vec<(String, String)>,
+}
+
+impl Upgrade {
+    /// Whether writing a requirement is part of it, which is what makes it more than an update.
+    pub fn writes_manifests(&self) -> bool {
+        !self.changes.is_empty()
+    }
+
+    /// The manifests it would write, each once, in the order they are written.
+    pub fn manifests(&self, root: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for change in &self.changes {
+            let name = change
+                .manifest
+                .strip_prefix(root)
+                .unwrap_or(&change.manifest)
+                .display()
+                .to_string();
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+}
+
+/// One dependency an upgrade takes somewhere, and what it takes to get it there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpgradeItem {
+    pub dependency: Dependency,
+    /// The version it goes to.
+    pub target: String,
+    /// The requirement as the manifest writes it, and as it would write it; `None` when the
+    /// requirement stays as it is.
+    pub requirement: Option<(String, String)>,
+    /// Whether the requirement it writes pins what it asks for, so that writing it changes what
+    /// whoever wrote it decided.
+    pub pinned: bool,
 }
 
 /// One command of a job, and what to say about it.
@@ -497,6 +548,8 @@ pub struct RustState {
     pub query: String,
     /// The commands changing the installation right now.
     job: Option<Job>,
+    /// The manifests an upgrade wrote, and what they said before: put back if its commands fail.
+    written: Vec<project::manifest::Applied>,
     /// What the last `rustup check` said about each toolchain.
     pub updates: Vec<Update>,
     /// What the last check of the registries said; `None` before any was made.
@@ -522,6 +575,7 @@ impl RustState {
             details: HashMap::new(),
             query: String::new(),
             job: None,
+            written: Vec::new(),
             updates: Vec::new(),
             crate_updates: None,
             log: Vec::new(),
@@ -544,6 +598,7 @@ impl RustState {
             details: HashMap::new(),
             query: String::new(),
             job: None,
+            written: Vec::new(),
             updates: Vec::new(),
             crate_updates: None,
             log,
@@ -1058,6 +1113,30 @@ impl RustState {
         })
     }
 
+    /// The dependencies that have somewhere to go: a newer version their requirement admits, or a
+    /// newer one still, which only an upgrade that changes the requirement reaches.
+    pub fn upgradable_dependencies(
+        &self,
+    ) -> impl Iterator<Item = (&Dependency, &DependencyUpdate)> {
+        let (dependencies, found) = self.checked();
+        dependencies.iter().filter_map(move |dependency| {
+            let update = found.iter().find(|update| update.is_about(dependency))?;
+            let admitted = dependency
+                .locked
+                .as_deref()
+                .and_then(|locked| update.update_for(locked));
+            (admitted.is_some() || update.latest.is_some()).then_some((dependency, update))
+        })
+    }
+
+    /// Tells the window that something it asked for did not work, in a toast.
+    pub fn warn(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        cx.emit(Event::Notice {
+            message: message.into(),
+            error: true,
+        });
+    }
+
     /// What the last check said of `dependency`, while it is locked at the version it was then.
     pub fn dependency_update(&self, dependency: &Dependency) -> Option<&DependencyUpdate> {
         let (_, found) = self.checked();
@@ -1121,6 +1200,151 @@ impl RustState {
                 subject,
                 done,
                 after: After::ReloadProject,
+                steps,
+            },
+            SUCCESS,
+            cx,
+        );
+    }
+
+    /// What an upgrade of the dependencies named `names` would do: which of them would go to a
+    /// version their requirement does not admit, and what writing the new requirement changes in
+    /// the manifests. Nothing is written, so this is what a confirmation can show first.
+    ///
+    /// A dependency whose next version is one its requirement already admits is part of it too,
+    /// and is brought up to date in the same job: it asks for nothing more than an update.
+    pub fn plan_upgrade(&self, names: &[String]) -> Upgrade {
+        let Some((_, project)) = self.ready_project() else {
+            return Upgrade::default();
+        };
+        let mut upgrade = Upgrade::default();
+        for dependency in &project.dependencies {
+            if !names.contains(&dependency.name) {
+                continue;
+            }
+            let Some(update) = self.dependency_update(dependency) else {
+                continue;
+            };
+            let admitted = dependency
+                .locked
+                .as_deref()
+                .and_then(|locked| update.update_for(locked));
+            let Some(latest) = update.latest.clone() else {
+                if let Some(next) = admitted {
+                    upgrade.items.push(UpgradeItem {
+                        dependency: dependency.clone(),
+                        target: next.to_string(),
+                        requirement: None,
+                        pinned: false,
+                    });
+                }
+                continue;
+            };
+            let changes = match project::manifest::changes(&project, dependency, &latest) {
+                Ok(changes) => changes,
+                Err(message) => {
+                    upgrade.refused.push((dependency.name.clone(), message));
+                    continue;
+                }
+            };
+            let (before, after) = changes
+                .first()
+                .map(|change| (change.before.clone(), change.after.clone()))
+                .unwrap_or_default();
+            upgrade.items.push(UpgradeItem {
+                dependency: dependency.clone(),
+                target: latest,
+                requirement: Some((before.clone(), after)),
+                pinned: project::manifest::pinned(&before),
+            });
+            upgrade.changes.extend(changes);
+        }
+        upgrade
+    }
+
+    /// Writes the requirements an upgrade asks for, then brings the lock file after them.
+    ///
+    /// The manifests are written first, because cargo reads them to know what it may resolve to;
+    /// a command that does not work puts them back, so that a failed upgrade leaves the project as
+    /// it was.
+    pub fn upgrade(&mut self, upgrade: Upgrade, cx: &mut Context<Self>) {
+        if upgrade.items.is_empty() {
+            return;
+        }
+        let Some((cargo, project)) = self.ready_project() else {
+            return;
+        };
+        let Some(cargo) = cargo else {
+            cx.emit(Event::Notice {
+                message: tr!("state.cannot.update_dependencies"),
+                error: true,
+            });
+            return;
+        };
+        let written = match project::manifest::apply(&upgrade.changes) {
+            Ok(written) => written,
+            Err(message) => {
+                cx.emit(Event::Notice {
+                    message,
+                    error: true,
+                });
+                return;
+            }
+        };
+        if !written.is_empty() {
+            let files = upgrade.manifests(&project.root);
+            self.log.push(LogLine::Heading(tr!(
+                "state.upgrade.manifests",
+                files = files.join(&tr!("common.list_separator"))
+            )));
+        }
+        self.written = written;
+        let mut steps = Vec::with_capacity(upgrade.items.len());
+        for item in &upgrade.items {
+            let heading = match &item.requirement {
+                Some((before, after)) => tr!(
+                    "state.upgrade.heading",
+                    name = item.dependency.name,
+                    from = before,
+                    to = after,
+                    version = item.target
+                ),
+                None => tr!(
+                    "state.deps.update.heading",
+                    name = item.dependency.name,
+                    locked = item.dependency.locked.clone().unwrap_or_default(),
+                    next = item.target
+                ),
+            };
+            // A requirement that moved takes the package with it: the version the lock file holds
+            // is named where it has to be told apart, and cargo re-resolves it from there, since
+            // the manifest no longer admits it.
+            let invocation = updates::update(&cargo, &project, &item.dependency);
+            steps.push(Step {
+                heading,
+                target: Some(item.dependency.name.clone()),
+                invocation,
+            });
+        }
+        let (subject, done) = match steps.as_slice() {
+            [] => return,
+            [only] => (
+                only.heading.clone(),
+                tr!(
+                    "state.upgrade.done",
+                    name = only.target.clone().unwrap_or_default()
+                ),
+            ),
+            many => (
+                tr!("state.upgrade.about"),
+                tr!("state.upgrade.many_done", count = many.len()),
+            ),
+        };
+        self.run(
+            Task {
+                subject,
+                done,
+                after: After::Upgrade,
                 steps,
             },
             SUCCESS,
@@ -1700,6 +1924,22 @@ impl RustState {
             After::Reload if worked > 0 || job.cancelled => self.refresh(cx),
             // … or, for a project, part of its lock file.
             After::ReloadProject if worked > 0 || job.cancelled => self.refresh_project(cx),
+            // A project whose requirements were rewritten: the lock file follows them once every
+            // command worked, and the manifests go back when one did not.
+            After::Upgrade => {
+                if job.failed.is_empty() {
+                    self.written.clear();
+                } else {
+                    let put_back = project::manifest::revert(&std::mem::take(&mut self.written));
+                    if put_back > 0 {
+                        self.log.push(LogLine::Heading(tr!(
+                            "state.upgrade.reverted",
+                            count = put_back
+                        )));
+                    }
+                }
+                self.refresh_project(cx);
+            }
             After::ReloadToolchains if worked > 0 || job.cancelled => {
                 self.updates.clear();
                 self.refresh(cx);

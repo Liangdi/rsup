@@ -6,6 +6,7 @@
 //! written: the commands that update dependencies are the only ones that change its files.
 
 pub mod lockfile;
+pub mod manifest;
 pub mod metadata;
 pub mod tree;
 pub mod updates;

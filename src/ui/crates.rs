@@ -119,21 +119,27 @@ impl CratesPage {
             busy: state.job().is_some(),
             updating: state.job().and_then(|job| job.target().map(str::to_string)),
             picked: self.picked.clone(),
-            rows: crates
-                .into_iter()
-                .flatten()
-                .filter(|krate| krate.matches(&state.query))
-                .filter_map(|krate| {
-                    let latest = state
-                        .crate_update(krate)
-                        .map(|update| update.latest.clone());
-                    // Only the crates with a newer version, once that is asked for.
-                    (!self.only_outdated || latest.is_some()).then(|| Row {
-                        latest,
-                        krate: krate.clone(),
+            rows: {
+                let mut rows: Vec<Row> = crates
+                    .into_iter()
+                    .flatten()
+                    .filter(|krate| krate.matches(&state.query))
+                    .filter_map(|krate| {
+                        let latest = state
+                            .crate_update(krate)
+                            .map(|update| update.latest.clone());
+                        // Only the crates with a newer version, once that is asked for.
+                        (!self.only_outdated || latest.is_some()).then(|| Row {
+                            latest,
+                            krate: krate.clone(),
+                        })
                     })
-                })
-                .collect(),
+                    .collect();
+                // What a check found goes first, so that the crates that can be updated are seen
+                // before the ones that are up to date.
+                rows.sort_by_key(|row| row.latest.is_none());
+                rows
+            },
             total: crates.map_or(0, |crates| crates.len()),
             query: state.query.trim().to_string(),
             loading: state.snapshot.is_none(),
@@ -1076,6 +1082,38 @@ mod tests {
             .unwrap();
         click(window, cx, "only-outdated");
         assert_eq!(rows(&page, cx), ["ripgrep", "just", "starship"]);
+
+        std::fs::remove_dir_all(&home).expect("to remove the fake toolchain");
+    }
+
+    /// A crate the check found a newer version for comes before the ones it did not, whatever
+    /// order they were read in.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn the_crates_that_can_be_updated_come_first(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let home = fake_installation();
+        let state = cx.update(|cx| {
+            cx.new(|_| {
+                let mut state = RustState::with_log(Vec::new());
+                state.snapshot = Some(snapshot_of(&home, &[("alpha", "1.0.0"), ("zeta", "1.0.0")]));
+                state.crate_updates = Some(Loadable::Loaded(CrateUpdates {
+                    updates: vec![CrateUpdate {
+                        name: "zeta".into(),
+                        installed: "1.0.0".into(),
+                        latest: "2.0.0".into(),
+                    }],
+                    ..Default::default()
+                }));
+                state
+            })
+        });
+        let (_window, page) = open_window(cx, size(px(PAGE_WIDTH), px(640.)), |window, cx| {
+            cx.new(|cx| CratesPage::new(&state, window, cx))
+        });
+        cx.run_until_parked();
+
+        assert_eq!(rows(&page, cx), ["zeta", "alpha"]);
 
         std::fs::remove_dir_all(&home).expect("to remove the fake toolchain");
     }
