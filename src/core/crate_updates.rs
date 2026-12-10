@@ -248,12 +248,15 @@ pub fn update(
     {
         args.extend(["--target".to_string(), target.to_string()]);
     }
+    // `cargo install` builds, and the bar it draws while it builds is where it counts what is
+    // left to do.
     Ok(Invocation {
         program: cargo.to_path_buf(),
         args,
         directory: Some(cargo_home.to_path_buf()),
         env: Vec::new(),
-    })
+    }
+    .reporting_progress())
 }
 
 /// The file in the index that stands in for crates.io which lists the versions of `name`.
@@ -856,6 +859,9 @@ not json\n\
                 &["install", "just", "--version", "1.60.0"]
             )
             .in_directory("/srv/cargo")
+            // How far the build has got is in the bar it draws, and it draws none unless told to
+            // whatever its output is.
+            .reporting_progress()
         );
     }
 

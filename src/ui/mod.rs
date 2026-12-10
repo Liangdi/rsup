@@ -49,7 +49,7 @@ use registry::RegistryPage;
 use state::{DirSize, Event, Loadable, Outcome, RustState, format_elapsed};
 use terminal::TerminalView;
 use toolchains::ToolchainsPage;
-use widgets::{ellipsis, registry_tag};
+use widgets::{ellipsis, progress_bar, registry_tag};
 
 /// How high the terminal opens under the page.
 const TERMINAL_HEIGHT: Pixels = px(280.);
@@ -400,34 +400,40 @@ impl Workbench {
                     .font_weight(FontWeight::MEDIUM),
             )
             .child(div().flex_1())
-            .child(
-                Button::new("open-project")
-                    .ghost()
-                    .small()
-                    .icon(Icon::new(IconName::FolderOpen))
-                    .tooltip(if project_open {
-                        "打开另一个 Cargo 项目"
-                    } else {
-                        "打开 Cargo 项目"
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| this.choose_project(window, cx))),
-            )
-            .when(project_open, |this| {
+            // What opens and closes is the project, so only its own page offers the two: on the
+            // pages about the installation they would be in the way of what those pages are for.
+            .when(self.page == Page::Project, |this| {
                 this.child(
-                    Button::new("close-project")
+                    Button::new("open-project")
                         .ghost()
                         .small()
-                        .icon(Icon::new(CatalogIcon::X))
-                        .disabled(busy)
-                        .tooltip(if busy {
-                            "正在更新，先取消"
+                        .icon(Icon::new(IconName::FolderOpen))
+                        .tooltip(if project_open {
+                            "打开另一个 Cargo 项目"
                         } else {
-                            "关闭项目"
+                            "打开 Cargo 项目"
                         })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.update(cx, |state, cx| state.close_project(cx));
-                        })),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.choose_project(window, cx)),
+                        ),
                 )
+                .when(project_open, |this| {
+                    this.child(
+                        Button::new("close-project")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(CatalogIcon::X))
+                            .disabled(busy)
+                            .tooltip(if busy {
+                                "正在更新，先取消"
+                            } else {
+                                "关闭项目"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, |state, cx| state.close_project(cx));
+                            })),
+                    )
+                })
             })
             .when(self.page == Page::Crates, |this| {
                 this.child(
@@ -495,9 +501,9 @@ impl Workbench {
                 .left(registry_tag(registry).small().child(registry.label()));
         }
         if let Some(job) = state.job() {
-            let title = job.title();
-            let elapsed = format_elapsed(job.elapsed());
-            // The newest line is the progress: whatever rustup or cargo is writing right now.
+            let progress = job.report();
+            let overall = progress.overall();
+            // The newest line is what the command wrote last: whatever rustup or cargo is doing.
             let latest = job
                 .output()
                 .last()
@@ -505,16 +511,31 @@ impl Workbench {
                 .unwrap_or_else(|| "正在启动…".to_string());
             bar = bar
                 .right(Spinner::new().xsmall())
-                .right(ellipsis(title).max_w(px(220.)))
+                .right(ellipsis(progress.title).max_w(px(220.)))
+                // How far it has got, as a bar: of the batch, and of the command running now when
+                // that one counts what is left of it.
+                .right(progress_bar("job-progress-bar", overall, 72.))
+                // What the command is doing now, and how far it has got; what it last wrote when
+                // its output says nothing of that.
+                .right(match progress.phase {
+                    Some(phase) => ellipsis(phase)
+                        .max_w(px(160.))
+                        .text_color(cx.theme().muted_foreground),
+                    None => ellipsis(latest)
+                        .max_w(px(240.))
+                        .text_color(cx.theme().muted_foreground),
+                })
+                .when(progress.failed > 0, |bar| {
+                    bar.right(
+                        ellipsis(format!("{} 个失败", progress.failed))
+                            .max_w(px(110.))
+                            .text_color(cx.theme().danger),
+                    )
+                })
                 .right(
                     div()
                         .font_family(cx.theme().mono_font_family.clone())
-                        .child(elapsed),
-                )
-                .right(
-                    ellipsis(latest)
-                        .max_w(px(260.))
-                        .text_color(cx.theme().muted_foreground),
+                        .child(format_elapsed(progress.elapsed)),
                 )
                 .right(
                     Button::new("cancel-job")
@@ -928,6 +949,54 @@ mod tests {
                     .collect()
             })
             .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn only_the_project_page_opens_or_closes_a_project(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let home = fake_installation();
+        let state = cx.update(|cx| cx.new(|_| RustState::with_log(Vec::new())));
+        let (window, workbench) = around(cx, state.clone());
+        state.update(cx, |state, cx| {
+            state.project = Some(project_state(&home));
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // The project's own page opens another and closes the one open.
+        window
+            .update(cx, |_, window, cx| {
+                window.click(ElementId::Name("0-1".into()), cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| workbench.read(cx).page), Page::Project);
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.find("open-project").visible());
+                assert!(window.find("close-project").visible());
+            })
+            .unwrap();
+
+        // 全局包 is about what is installed for every project, whatever one is open: it offers
+        // neither, and keeps the room for the search of the packages it lists.
+        window
+            .update(cx, |_, window, cx| {
+                window.click(ElementId::Name("0-3".into()), cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| workbench.read(cx).page), Page::Crates);
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.try_find("open-project").is_none());
+                assert!(window.try_find("close-project").is_none());
+                assert!(window.find("refresh").visible());
+            })
+            .unwrap();
     }
 
     #[gpui_kit::test]

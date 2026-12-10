@@ -18,7 +18,7 @@ use crate::core::{
     registry,
     toolchain::CHECK_SUCCESS_CODES,
 };
-use crate::core::{config_toml, crate_updates, process::Invocation};
+use crate::core::{config_toml, crate_updates, process::Invocation, process::Written};
 
 /// How often the output of a running command is read out.
 const OUTPUT_TICK: Duration = Duration::from_millis(150);
@@ -141,6 +141,212 @@ struct Step {
     invocation: Invocation,
 }
 
+/// A command of a job that did not work, and what is said of it once the job is over.
+struct Failed {
+    /// What the command was about, as its heading said it: `更新 ripgrep 14.1.0 → 16.0.0`.
+    heading: String,
+    /// The crate or dependency it works on, when it works on one.
+    target: Option<String>,
+    /// Why it did not work, in one line.
+    reason: String,
+    /// Everything it wrote.
+    output: Vec<String>,
+}
+
+/// How far the command running now has got, as far as what it writes tells.
+///
+/// cargo and rustup do not say how much they have ahead of them, except in one place: the
+/// progress bar cargo draws when it was told to draw it anyway, whose frames count the units of
+/// the build. That count is what the bar of the job is made of; everything else is told in
+/// crates and components gone through.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Progress {
+    /// What the command is doing now.
+    phase: Phase,
+    /// How many crates or components it has downloaded.
+    downloaded: usize,
+    /// How many crates it has compiled.
+    compiled: usize,
+    /// How many packages, executables or components it has installed.
+    installed: usize,
+    /// How many packages it has updated.
+    updated: usize,
+    /// How many units of the build the last frame of cargo's bar counted as done, and how many
+    /// there are in all.
+    units: Option<(usize, usize)>,
+}
+
+/// The line without the colors it may wear, when the command was told to write them anyway.
+fn uncolored(mut line: &str) -> &str {
+    while let Some(colored) = line.strip_prefix('\u{1b}') {
+        match colored.find('m') {
+            Some(end) => line = colored[end + 1..].trim_start(),
+            // A sequence that is not one of colors: nothing of the line can be read.
+            None => return "",
+        }
+    }
+    line
+}
+
+/// What the command running now is doing.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Nothing its output says yet.
+    #[default]
+    Unsaid,
+    /// Reading an index: `Updating crates.io index`, or syncing a channel.
+    Index,
+    Downloading,
+    Compiling,
+    Installing,
+    Updating,
+    Removing,
+}
+
+impl Progress {
+    /// Reads a line of a command's output for what it says of how far the command has got.
+    fn read(&mut self, line: &str) {
+        // rustup says what it does behind an `info: `; cargo says it as it is, in colors when they
+        // were forced on.
+        let line = uncolored(line.trim());
+        let line = line.strip_prefix("info: ").unwrap_or(line);
+        if let Some((done, total)) = counted_units(line) {
+            // A frame of cargo's bar, which is the one place either of them says how much is
+            // ahead of it.
+            self.phase = if line.starts_with("Building [") {
+                Phase::Compiling
+            } else if line.starts_with("Updating [") {
+                Phase::Index
+            } else {
+                Phase::Downloading
+            };
+            self.units = Some((done, total));
+        } else if line.starts_with("Compiling ") {
+            self.phase = Phase::Compiling;
+            self.compiled += 1;
+        } else if line.starts_with("Downloaded ") || line.starts_with("downloading ") {
+            self.phase = Phase::Downloading;
+            self.downloaded += 1;
+        } else if line.starts_with("Downloading ") {
+            // What cargo says when it starts on the crates to build with.
+            self.phase = Phase::Downloading;
+        } else if line.starts_with("Installed ") || line.starts_with("installing ") {
+            self.phase = Phase::Installing;
+            self.installed += 1;
+        } else if line.starts_with("Installing ") {
+            // What cargo says when it starts on a package, before it compiles anything.
+            self.phase = Phase::Installing;
+        } else if line.starts_with("Removing ") || line.starts_with("uninstalling ") {
+            self.phase = Phase::Removing;
+        } else if line.starts_with("Updating crates.io index")
+            || line.starts_with("Updating `")
+            || line.starts_with("Updating git")
+            || line.starts_with("syncing channel updates")
+        {
+            self.phase = Phase::Index;
+        } else if line.starts_with("Updating ") {
+            self.phase = Phase::Updating;
+            self.updated += 1;
+        }
+    }
+
+    /// How far it has got, in a few words: `编译中 12/25`, or `下载中 · 3 个`. `None` while its
+    /// output says nothing.
+    fn summary(&self) -> Option<String> {
+        let counted = |what: &str, how_many: usize| match how_many {
+            0 => format!("{what}中"),
+            how_many => format!("{what}中 · {how_many} 个"),
+        };
+        match self.phase {
+            Phase::Unsaid => None,
+            Phase::Index => Some("更新索引".into()),
+            Phase::Downloading => Some(match self.units {
+                Some((done, total)) => format!("下载中 {done}/{total}"),
+                None => counted("下载", self.downloaded),
+            }),
+            Phase::Compiling => Some(match self.units {
+                // How many of the units of the build are done, and how many there are.
+                Some((done, total)) => format!("编译中 {done}/{total}"),
+                None => counted("编译", self.compiled),
+            }),
+            Phase::Installing => Some(counted("安装", self.installed)),
+            Phase::Updating => Some(counted("更新", self.updated)),
+            Phase::Removing => Some("移除中".into()),
+        }
+    }
+
+    /// How much of the build is done, in percent, when a frame of cargo's bar has said.
+    fn share(&self) -> Option<f32> {
+        self.units.map(|(done, total)| match total {
+            0 => 0.,
+            total => done as f32 / total as f32 * 100.,
+        })
+    }
+}
+
+/// A line of cargo's progress bar: `Building [====>   ] 12/25: serde, regex, …`, drawn again and
+/// again in place rather than printed as lines of its own. The line is trimmed by the time it
+/// gets here, and a frame of the bar always begins with what it is drawing.
+const BAR_FRAMES: [&str; 4] = ["Building [", "Downloading [", "Fetching [", "Updating ["];
+
+/// Whether the line is one cargo redraws in place rather than a line it printed: a frame of its
+/// progress bar, or one of the counters it puts beside it. Such a line is not worth a line of the
+/// terminal; what it counts is read instead.
+fn redrawn(line: &str) -> bool {
+    let line = line.trim();
+    BAR_FRAMES.iter().any(|frame| line.starts_with(frame))
+        // `Downloading 3 crates`, and `Fetch 14 complete; 1 pending`.
+        || (line.starts_with("Downloading ") && line.contains(" crate"))
+        || (line.starts_with("Fetch ") && line.contains(" complete"))
+}
+
+/// How many units of the build a frame of cargo's bar says are done, and how many there are in
+/// all. `None` for a line that is not a frame, or one that counts nothing.
+fn counted_units(line: &str) -> Option<(usize, usize)> {
+    let line = line.trim();
+    let frame = BAR_FRAMES
+        .iter()
+        .find_map(|frame| line.strip_prefix(frame))?;
+    let (_, after) = frame.split_once(']')?;
+    let counts = after.trim().split(':').next()?.trim();
+    let (done, total) = counts.split_once('/')?;
+    Some((done.trim().parse().ok()?, total.trim().parse().ok()?))
+}
+
+/// How a job that runs is getting on, for the status bar and the terminal header to show.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobProgress {
+    /// What it is doing as a whole: `正在更新全局包（3/12）`.
+    pub title: String,
+    /// How many of its commands have ended, worked or not.
+    pub done: usize,
+    /// How many commands it has in all.
+    pub total: usize,
+    /// How many of them did not work.
+    pub failed: usize,
+    /// How far the command running now has got, when its output tells: `编译中 12/25`.
+    pub phase: Option<String>,
+    /// How much of that there is to do is done, in percent, when cargo's progress bar said so:
+    /// it is the only place either of them counts what is ahead of it.
+    pub share: Option<f32>,
+    /// How long the job has been running.
+    pub elapsed: Duration,
+}
+
+impl JobProgress {
+    /// How far the job has got over all, in percent, for the bar that shows it. The command
+    /// running now counts for as much of one command as it has done. `None` while nothing can be
+    /// counted yet, which the bar shows by keeping on the move.
+    pub fn overall(&self) -> Option<f32> {
+        if self.total == 0 || (self.done == 0 && self.share.is_none()) {
+            return None;
+        }
+        // How far the command running now has got, as a part of one command.
+        let within = self.share.unwrap_or(0.) / 100.;
+        Some((((self.done as f32 + within) / self.total as f32) * 100.).min(100.))
+    }
+}
+
 /// A job before its first command starts.
 struct Task {
     /// What the job is doing as a whole, without `正在`: `更新全局包`.
@@ -161,8 +367,14 @@ pub struct Job {
     step: Step,
     /// The commands still to run.
     steps: VecDeque<Step>,
-    /// How many commands have worked so far.
+    /// How many commands have ended so far, worked or not.
     finished: usize,
+    /// The commands that did not work, in the order they ran.
+    failed: Vec<Failed>,
+    /// How far the command running now has got.
+    progress: Progress,
+    /// How many of its output lines were read for the progress so far.
+    parsed: usize,
     command: Option<Arc<core::process::Running>>,
     /// The exit codes that mean a command worked.
     success_codes: &'static [i32],
@@ -197,6 +409,19 @@ impl Job {
         &self.output
     }
 
+    /// How the job is getting on, in the few words the status bar and the terminal header show.
+    pub fn report(&self) -> JobProgress {
+        JobProgress {
+            title: self.title(),
+            done: self.finished,
+            total: self.step_count(),
+            failed: self.failed.len(),
+            phase: self.progress.summary(),
+            share: self.progress.share(),
+            elapsed: self.elapsed(),
+        }
+    }
+
     /// The toolchain or crate the command running now is working on.
     pub fn target(&self) -> Option<&str> {
         self.step.target.as_deref()
@@ -211,6 +436,36 @@ impl Job {
     /// How long the job has been running.
     pub fn elapsed(&self) -> Duration {
         self.started.elapsed()
+    }
+
+    /// Takes what the command running now has written, and reads the lines that came since the
+    /// last time for how far it has got.
+    fn follow_output(&mut self, written: Written) {
+        // Where reading goes on is told by how many lines were written, not by how long the list
+        // is: the list drops its oldest lines once it is long enough.
+        let dropped = written.count - written.lines.len();
+        let unread = self.parsed.saturating_sub(dropped);
+        for line in written.lines.iter().skip(unread) {
+            self.progress.read(line);
+        }
+        self.parsed = written.count;
+        // A frame of a progress bar is read and not kept: it was drawn again and again in place,
+        // and is no more than a line to scroll past in the terminal.
+        self.output = written
+            .lines
+            .into_iter()
+            .filter(|line| !redrawn(line))
+            .collect();
+    }
+
+    /// Starts the next command with nothing written or read of it yet.
+    fn start_step(&mut self, step: Step) {
+        self.step = step;
+        self.step_started = Instant::now();
+        self.output.clear();
+        self.parsed = 0;
+        self.progress = Progress::default();
+        self.command = None;
     }
 }
 
@@ -507,8 +762,8 @@ impl RustState {
     /// Brings up to date crates the last check found newer versions for, one after the other, in
     /// the order they are installed.
     ///
-    /// `only` names the ones to bring up to date; every one of them when it is `None`. The job
-    /// stops at the first crate that is not updated, leaving the rest as they are.
+    /// `only` names the ones to bring up to date; every one of them when it is `None`. A crate
+    /// that does not update is left as it is, and the ones after it are still tried.
     pub fn update_crates(&mut self, only: Option<&[String]>, cx: &mut Context<Self>) {
         let Some(snapshot) = self.snapshot.as_ref() else {
             return;
@@ -782,7 +1037,7 @@ impl RustState {
     /// versions for, one after the other, each as far as its requirement admits.
     ///
     /// `only` names the ones to bring up to date; every one with a newer version when it is
-    /// `None`. The job stops at the first that is not updated, leaving the rest as they are.
+    /// `None`. One that does not update is left as it is, and the ones after it are still tried.
     pub fn update_dependencies(&mut self, only: Option<&[String]>, cx: &mut Context<Self>) {
         let outdated: Vec<(&Dependency, &DependencyUpdate)> = self
             .outdated_dependencies()
@@ -1201,7 +1456,8 @@ impl RustState {
         );
     }
 
-    /// Starts the job and follows its commands until the last of them ends or one fails.
+    /// Starts the job and follows its commands until the last of them ends or the user cancels
+    /// it.
     ///
     /// One job changes the installation at a time: rustup would make the others wait anyway.
     fn run(&mut self, task: Task, success_codes: &'static [i32], cx: &mut Context<Self>) {
@@ -1227,6 +1483,9 @@ impl RustState {
             step,
             steps,
             finished: 0,
+            failed: Vec::new(),
+            progress: Progress::default(),
+            parsed: 0,
             command: None,
             success_codes,
             cancelled: false,
@@ -1263,7 +1522,7 @@ impl RustState {
     /// Records how the job's command ended. Returns whether the job goes on with its next command.
     fn step_ended(
         &mut self,
-        ended: io::Result<(ExitStatus, Vec<String>)>,
+        ended: io::Result<(ExitStatus, Written)>,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(mut job) = self.job.take() else {
@@ -1273,28 +1532,17 @@ impl RustState {
         let (result, output) = match ended {
             Ok((status, output)) => (Ok(status), output),
             // A command that could not be followed wrote no more than was read of it.
-            Err(error) => (Err(error), std::mem::take(&mut job.output)),
+            Err(error) => (
+                Err(error),
+                Written {
+                    lines: std::mem::take(&mut job.output),
+                    count: job.parsed,
+                },
+            ),
         };
         let succeeded = result
             .as_ref()
             .is_ok_and(|status| job.success_codes.contains(&status.code().unwrap_or(-1)));
-        // A command the user cancelled may have changed part of the installation, but it did not
-        // work, so the ones after it are not started.
-        if succeeded
-            && !job.cancelled
-            && let Some(step) = job.steps.pop_front()
-        {
-            self.record(output, End::Done(took));
-            job.finished += 1;
-            job.step = step;
-            job.step_started = Instant::now();
-            job.output.clear();
-            job.command = None;
-            self.log.push(LogLine::Heading(job.step.heading.clone()));
-            self.job = Some(job);
-            cx.notify();
-            return true;
-        }
         let end = if job.cancelled {
             End::Cancelled(took)
         } else if succeeded {
@@ -1302,9 +1550,50 @@ impl RustState {
         } else {
             End::Failed(took)
         };
-        self.record(output.clone(), end);
-        self.finish(job, result, output, cx);
-        false
+        // A command that did not work is left as it is, and said so once the job is over. The
+        // commands after it still run: one crate that fails to build keeps the rest from being
+        // updated to no good end.
+        if !succeeded && !job.cancelled {
+            let reason = result
+                .as_ref()
+                .err()
+                .map(ToString::to_string)
+                .or_else(|| core::process::explain(output.lines.iter().map(String::as_str)))
+                .unwrap_or_else(|| "命令没有成功结束".to_string());
+            job.failed.push(Failed {
+                heading: job.step.heading.clone(),
+                target: job.step.target.clone(),
+                reason,
+                output: output.lines.clone(),
+            });
+        }
+        self.record(output.lines.clone(), end);
+        // What the command wrote is kept for what the job says at the end of it.
+        job.follow_output(output);
+        // A command that was cancelled did not finish: the job ends with it.
+        if !job.cancelled {
+            job.finished += 1;
+        }
+        // A command the user cancelled may have changed part of the installation, but it did not
+        // work, so the ones after it are not started.
+        let next = if job.cancelled {
+            None
+        } else {
+            job.steps.pop_front()
+        };
+        match next {
+            Some(step) => {
+                job.start_step(step);
+                self.log.push(LogLine::Heading(job.step.heading.clone()));
+                self.job = Some(job);
+                cx.notify();
+                true
+            }
+            _ => {
+                self.finish(job, cx);
+                false
+            }
+        }
     }
 
     /// Puts a finished command into the terminal: what it wrote, and how it ended. What it was
@@ -1316,29 +1605,24 @@ impl RustState {
 
     /// Closes the job: reads the installation again if it changed anything, and tells the window
     /// how the job ended.
-    fn finish(
-        &mut self,
-        job: Job,
-        result: io::Result<ExitStatus>,
-        output: Vec<String>,
-        cx: &mut Context<Self>,
-    ) {
+    fn finish(&mut self, job: Job, cx: &mut Context<Self>) {
         // The job is over for everything that showed it, whatever is made of how it ended.
         cx.notify();
-        let succeeded = result
-            .as_ref()
-            .is_ok_and(|status| job.success_codes.contains(&status.code().unwrap_or(-1)));
+        // The commands that worked, as opposed to those that ended without working.
+        let worked = job.finished - job.failed.len();
         let mut done = job.done.clone();
         match job.after {
-            After::Updates if succeeded => {
-                self.updates = core::toolchain::parse_check(&output.join("\n"));
+            // `rustup check` says what it found only when it worked.
+            After::Updates if job.failed.is_empty() => {
+                self.updates = core::toolchain::parse_check(&job.output.join("\n"));
                 done = summarise_updates(&self.updates);
             }
-            // A command that was cancelled may already have changed part of the installation.
-            After::Reload if succeeded || job.cancelled => self.refresh(cx),
+            // A command that was cancelled, or that did not work, may already have changed part
+            // of the installation.
+            After::Reload if worked > 0 || job.cancelled => self.refresh(cx),
             // … or, for a project, part of its lock file.
-            After::ReloadProject if succeeded || job.cancelled => self.refresh_project(cx),
-            After::ReloadToolchains if succeeded || job.cancelled => {
+            After::ReloadProject if worked > 0 || job.cancelled => self.refresh_project(cx),
+            After::ReloadToolchains if worked > 0 || job.cancelled => {
                 self.updates.clear();
                 self.refresh(cx);
             }
@@ -1346,34 +1630,22 @@ impl RustState {
         }
 
         let outcome = if job.cancelled {
-            let undone = job.steps.len() + usize::from(!succeeded);
-            let subject = if job.finished == 0 && undone <= 1 {
+            // The command that was running is the one that did not finish, and those after it
+            // never started.
+            let undone = job.steps.len() + 1;
+            let subject = if worked == 0 && undone <= 1 {
                 job.subject.clone()
             } else {
-                format!(
-                    "{}（已完成 {} 个，未完成 {undone} 个）",
-                    job.subject, job.finished
-                )
+                format!("{}（已完成 {worked} 个，未完成 {undone} 个）", job.subject)
             };
             Outcome::Cancelled(subject)
-        } else if succeeded {
+        } else if job.failed.is_empty() {
             Outcome::Done(done)
         } else {
-            let reason = result
-                .err()
-                .map(|error| error.to_string())
-                .or_else(|| core::process::explain(output.iter().map(String::as_str)))
-                .unwrap_or_else(|| "命令没有成功结束".to_string());
-            let message = if job.finished == 0 && job.steps.is_empty() {
-                reason
-            } else {
-                format!(
-                    "{reason}（{} 这一步没有完成，之后还有 {} 步）",
-                    job.step.heading,
-                    job.steps.len()
-                )
-            };
-            Outcome::Failed { message, output }
+            Outcome::Failed {
+                message: failure_message(&job, worked),
+                output: failure_output(&job),
+            }
         };
         cx.emit(Event::JobEnded(outcome));
     }
@@ -1436,7 +1708,7 @@ async fn follow(
     this: &WeakEntity<RustState>,
     cx: &mut AsyncApp,
     invocation: Invocation,
-) -> io::Result<(ExitStatus, Vec<String>)> {
+) -> io::Result<(ExitStatus, Written)> {
     let started = cx
         .background_executor()
         .spawn(async move { core::process::start(&invocation) })
@@ -1464,7 +1736,7 @@ async fn follow(
             Ok((None, output)) => {
                 _ = this.update(cx, |this, cx| {
                     if let Some(job) = this.job.as_mut() {
-                        job.output = output;
+                        job.follow_output(output);
                     }
                     cx.notify();
                 })
@@ -1474,6 +1746,52 @@ async fn follow(
             Err(error) => return Err(error),
         }
     }
+}
+
+/// What a job of which some commands did not work says of itself: how many worked, and each of
+/// those that did not, with why. A job of one command says only why it did not work.
+fn failure_message(job: &Job, worked: usize) -> String {
+    if job.finished == 1 {
+        return job.failed[0].reason.clone();
+    }
+    let listed = job
+        .failed
+        .iter()
+        .map(|failed| {
+            let what = failed
+                .target
+                .clone()
+                .unwrap_or_else(|| failed.heading.clone());
+            format!("{what}：{}", failed.reason)
+        })
+        .collect::<Vec<_>>()
+        .join("；");
+    if worked == 0 {
+        format!(
+            "{}：{} 个都没有更新（{listed}）",
+            job.subject,
+            job.failed.len()
+        )
+    } else {
+        format!(
+            "{}：{worked} 个已更新，{} 个没有更新（{listed}）",
+            job.subject,
+            job.failed.len()
+        )
+    }
+}
+
+/// What the commands that did not work wrote, each under what it was about when more than one
+/// command ran: what the dialog that shows a failure shows.
+fn failure_output(job: &Job) -> Vec<String> {
+    let mut lines = Vec::new();
+    for failed in &job.failed {
+        if job.finished > 1 {
+            lines.push(format!("── {}", failed.heading));
+        }
+        lines.extend(failed.output.iter().cloned());
+    }
+    lines
 }
 
 /// What to say about a check, in one line.
@@ -1566,6 +1884,282 @@ mod tests {
     }
 
     #[test]
+    fn how_far_a_command_has_got_is_read_off_what_it_writes() {
+        let mut progress = Progress::default();
+        // Nothing said yet, nothing to show.
+        assert_eq!(progress.summary(), None);
+        progress.read("    Finished `release` profile [optimized]");
+        assert_eq!(progress.summary(), None);
+
+        // `cargo install`, from the index through the build to the executable.
+        let cargo = [
+            ("  Installing ripgrep v14.1.1", "安装中"),
+            ("    Updating crates.io index", "更新索引"),
+            ("  Downloaded libc v0.2.155", "下载中 · 1 个"),
+            ("  Downloaded grep v0.3.1", "下载中 · 2 个"),
+            ("   Compiling proc-macro2 v1.0.86", "编译中 · 1 个"),
+            ("   Compiling quote v1.0.36", "编译中 · 2 个"),
+            // The same, in the colors cargo writes when it was told to use them anyway.
+            (
+                "\u{1b}[1m\u{1b}[32m   Compiling serde v1.0.200\u{1b}[0m",
+                "编译中 · 3 个",
+            ),
+            (
+                "    Finished `release` profile [optimized]",
+                "编译中 · 3 个",
+            ),
+            ("  Installing /Users/x/.cargo/bin/rg", "安装中"),
+            ("   Installed package `ripgrep v14.1.1`", "安装中 · 1 个"),
+        ];
+        for (line, expected) in cargo {
+            progress.read(line);
+            assert_eq!(progress.summary().as_deref(), Some(expected), "{line}");
+        }
+
+        // `rustup toolchain install`, which says what it does behind an `info: `.
+        let mut rustup = Progress::default();
+        let rustup_lines = [
+            (
+                "info: syncing channel updates for 'stable-aarch64-apple-darwin'",
+                "更新索引",
+            ),
+            (
+                "info: latest update on 2026-01-01, rust version 1.90.0",
+                "更新索引",
+            ),
+            ("info: downloading component 'cargo'", "下载中 · 1 个"),
+            ("info: downloading component 'rust-std'", "下载中 · 2 个"),
+            ("info: installing component 'cargo'", "安装中 · 1 个"),
+            ("info: uninstalling component 'rust-docs'", "移除中"),
+        ];
+        for (line, expected) in rustup_lines {
+            rustup.read(line);
+            assert_eq!(rustup.summary().as_deref(), Some(expected), "{line}");
+        }
+
+        // `cargo update`, which updates packages rather than compiling them.
+        let mut update = Progress::default();
+        let update_lines = [
+            ("    Updating crates.io index", "更新索引"),
+            ("    Updating anyhow v1.0.100 -> v1.0.105", "更新中 · 1 个"),
+            ("    Updating serde v1.0.200 -> v1.0.229", "更新中 · 2 个"),
+            ("    Unchanged tool v1.0.0", "更新中 · 2 个"),
+        ];
+        for (line, expected) in update_lines {
+            update.read(line);
+            assert_eq!(update.summary().as_deref(), Some(expected), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_bar_of_a_job_shows_the_batch_and_the_command_it_runs() {
+        let job = |done, total, share| JobProgress {
+            title: String::new(),
+            done,
+            total,
+            failed: 0,
+            phase: None,
+            share,
+            elapsed: Duration::ZERO,
+        };
+
+        // Nothing to count yet: the bar keeps moving rather than sitting empty.
+        assert_eq!(job(0, 1, None).overall(), None);
+        assert_eq!(job(0, 3, None).overall(), None);
+        // The third of three commands done.
+        let third = job(1, 3, None).overall().expect("a share");
+        assert!((third - 33.33).abs() < 0.01, "{third}");
+        // The first of three, half way through its own build.
+        let half = job(0, 3, Some(50.)).overall().expect("a share");
+        assert!((half - 16.67).abs() < 0.01, "{half}");
+        // One command on its own is its own build.
+        let one = job(0, 1, Some(48.)).overall().expect("a share");
+        assert!((one - 48.).abs() < 0.01, "{one}");
+        // The last of them, done but for the last line it writes.
+        let almost = job(2, 3, Some(90.)).overall().expect("a share");
+        assert!((almost - 96.67).abs() < 0.01, "{almost}");
+    }
+
+    #[test]
+    fn a_frame_of_cargo_s_bar_says_how_much_of_the_build_is_done() {
+        let mut progress = Progress::default();
+        // The lines it prints beside the bar, as it does without being asked to draw one.
+        progress.read("   Compiling proc-macro2 v1.0.86");
+        assert_eq!(progress.summary().as_deref(), Some("编译中 · 1 个"));
+        assert_eq!(progress.share(), None);
+
+        // The bar itself, which it draws when told to whatever its output is, and which is the
+        // one place it says how much of the build there is: twelve of twenty-five units done.
+        progress.read("    Building [=====>           ] 12/25: serde, regex, libc");
+        assert_eq!(progress.summary().as_deref(), Some("编译中 12/25"));
+        let share = progress.share().expect("a share of the build");
+        assert!((share - 48.).abs() < 0.01, "{share}");
+
+        // Every frame of it is a line of its own, and the last one says the most.
+        progress.read("    Building [=========>       ] 20/25: serde, regex, libc");
+        assert_eq!(progress.summary().as_deref(), Some("编译中 20/25"));
+
+        // The same, of what it fetches before it builds.
+        progress.read("    Fetching [==>              ] 3/14: crates.io");
+        assert_eq!(progress.summary().as_deref(), Some("下载中 3/14"));
+        // A line of the counts it draws beside the bar is no frame, and counts nothing new.
+        progress.read("      Fetch 1 complete; 1 pending");
+        assert_eq!(progress.summary().as_deref(), Some("下载中 3/14"));
+    }
+
+    #[test]
+    fn the_frames_cargo_draws_again_and_again_are_no_lines_of_the_terminal() {
+        for frame in [
+            "    Building [=====>           ] 12/25: serde, regex",
+            "    Downloading [==>          ] 2/14",
+            "    Fetching [==>             ] 3/14",
+            " Downloading 3 crates",
+            "      Fetch 1 complete; 1 pending",
+        ] {
+            assert!(redrawn(frame), "{frame}");
+        }
+        for line in [
+            "   Compiling serde v1.0.200",
+            " Downloading serde v1.0.200",
+            "  Downloaded serde v1.0.200",
+            "    Finished `release` profile [optimized]",
+            "info: installing component 'cargo'",
+        ] {
+            assert!(!redrawn(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_bar_is_read_for_how_far_the_job_has_got_and_not_kept_for_the_terminal() {
+        let mut job = job("更新 ripgrep 14.1.0 → 16.0.0", &[]);
+        job.follow_output(Written {
+            lines: vec![
+                " Downloading 3 crates".to_string(),
+                "    Building [=====>           ] 12/25: serde, regex".to_string(),
+                "    Building [=========>       ] 20/25: serde, regex".to_string(),
+            ],
+            count: 3,
+        });
+
+        let report = job.report();
+        assert_eq!(report.phase.as_deref(), Some("编译中 20/25"));
+        assert!((report.share.expect("a share of the build") - 80.).abs() < 0.01);
+        // Nothing the bar drew was left for the terminal to show, since it was drawn in place.
+        assert!(job.output().is_empty(), "{:?}", job.output());
+    }
+
+    #[test]
+    fn reading_carries_on_where_it_left_off_once_a_long_build_drops_its_oldest_lines() {
+        let mut job = job("更新 ripgrep 14.1.0 → 16.0.0", &[]);
+        // As many lines as the terminal keeps, all of them read: the next one is worth reading
+        // whatever happens to the list.
+        let long = |from: usize, to: usize| {
+            (from..to)
+                .map(|name| format!("   Compiling crate{name} v1.0.0"))
+                .collect::<Vec<_>>()
+        };
+        job.follow_output(Written {
+            lines: long(0, 5_000),
+            count: 5_000,
+        });
+        assert_eq!(job.report().phase.as_deref(), Some("编译中 · 5000 个"));
+
+        // One line more, and the list dropped its first: what was read is not read again, and the
+        // frame that came in is.
+        let mut kept = long(1, 5_000);
+        kept.push("    Building [===>               ] 7/25: a, b".to_string());
+        job.follow_output(Written {
+            lines: kept,
+            count: 5_001,
+        });
+        assert_eq!(job.report().phase.as_deref(), Some("编译中 7/25"));
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn the_progress_of_the_command_that_runs_is_shown_with_the_rest_of_the_job(
+        cx: &mut TestAppContext,
+    ) {
+        let (state, _) = watched(cx);
+        state.update(cx, |state, cx| {
+            state.run(
+                task(vec![
+                    updating(
+                        "更新 a 1.0.0 → 1.1.0",
+                        "a",
+                        "echo '   Compiling a v1.0.0'; echo '   Compiling b v2.0.0'; exec sleep 30",
+                    ),
+                    updating("更新 b 2.0.0 → 2.1.0", "b", "echo two"),
+                ]),
+                SUCCESS,
+                cx,
+            )
+        });
+
+        // The lines the command writes are read as they come, and said in a few words beside how
+        // many of the job's commands are done.
+        let mut report = None;
+        for _ in 0..200 {
+            tick(cx);
+            report = state.read_with(cx, |state, _| state.job().map(|job| job.report()));
+            if report
+                .as_ref()
+                .is_some_and(|report| report.phase.as_deref() == Some("编译中 · 2 个"))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let report = report.expect("the job to run");
+        assert_eq!(report.title, "正在更新全局包（1/2）");
+        assert_eq!((report.done, report.total, report.failed), (0, 2, 0));
+        assert_eq!(report.phase.as_deref(), Some("编译中 · 2 个"));
+
+        state.update(cx, |state, cx| state.cancel_job(cx));
+        let_job_end(cx, &state);
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn the_command_after_one_that_did_not_work_starts_with_no_progress_of_its_own(
+        cx: &mut TestAppContext,
+    ) {
+        let (state, _) = watched(cx);
+        state.update(cx, |state, cx| {
+            state.run(
+                task(vec![
+                    updating(
+                        "更新 a 1.0.0 → 1.1.0",
+                        "a",
+                        "echo '   Compiling a v1.0.0'; exit 101",
+                    ),
+                    updating("更新 b 2.0.0 → 2.1.0", "b", "exec sleep 30"),
+                ]),
+                SUCCESS,
+                cx,
+            )
+        });
+
+        // Once the first command ended, what it compiled says nothing of the one after it.
+        let mut report = None;
+        for _ in 0..200 {
+            tick(cx);
+            report = state.read_with(cx, |state, _| state.job().map(|job| job.report()));
+            if report.as_ref().is_some_and(|report| report.done == 1) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let report = report.expect("the job to run");
+        assert_eq!(report.title, "正在更新全局包（2/2）");
+        assert_eq!((report.done, report.total, report.failed), (1, 2, 1));
+        assert_eq!(report.phase, None);
+
+        state.update(cx, |state, cx| state.cancel_job(cx));
+        let_job_end(cx, &state);
+    }
+
+    #[test]
     fn a_command_s_end_says_how_it_went_and_how_long_it_took() {
         let took = Duration::from_secs(75);
 
@@ -1592,6 +2186,9 @@ mod tests {
             },
             steps: VecDeque::new(),
             finished: 0,
+            failed: Vec::new(),
+            progress: Progress::default(),
+            parsed: 0,
             command: None,
             success_codes: SUCCESS,
             cancelled: false,
@@ -1727,6 +2324,14 @@ mod tests {
         }
     }
 
+    /// The same, working on a crate or toolchain called `target`.
+    fn updating(heading: &str, target: &str, script: &str) -> Step {
+        Step {
+            target: Some(target.to_string()),
+            ..step(heading, script)
+        }
+    }
+
     fn task(steps: Vec<Step>) -> Task {
         Task {
             subject: "更新全局包".into(),
@@ -1849,19 +2454,20 @@ mod tests {
 
     #[cfg(unix)]
     #[gpui_kit::test]
-    fn a_command_that_fails_ends_the_job_and_the_commands_after_it_are_not_run(
+    fn a_command_that_fails_leaves_the_rest_to_run_and_the_job_lists_what_did_not_work(
         cx: &mut TestAppContext,
     ) {
         let (state, events) = watched(cx);
         state.update(cx, |state, cx| {
             state.run(
                 task(vec![
-                    step("更新 a 1.0.0 → 1.1.0", "echo one"),
-                    step(
+                    updating("更新 a 1.0.0 → 1.1.0", "a", "echo one"),
+                    updating(
                         "更新 b 2.0.0 → 2.1.0",
+                        "b",
                         "echo started; echo 'error: could not compile `b`'; exit 101",
                     ),
-                    step("更新 c 3.0.0 → 3.1.0", "echo three"),
+                    updating("更新 c 3.0.0 → 3.1.0", "c", "echo three"),
                 ]),
                 SUCCESS,
                 cx,
@@ -1870,6 +2476,7 @@ mod tests {
 
         let_job_end(cx, &state);
 
+        // What did not work is left as it is, and the commands after it run all the same.
         assert_eq!(
             terminal_of(&state, cx),
             [
@@ -1880,14 +2487,22 @@ mod tests {
                 "started",
                 "error: could not compile `b`",
                 "失败",
+                "── 更新 c 3.0.0 → 3.1.0",
+                "three",
+                "完成",
             ]
         );
+        // What the job has to say is how many worked, and what did not with why.
         assert_eq!(
             events_of(&events, cx),
             [Event::JobEnded(Outcome::Failed {
-                message: "error: could not compile `b`（更新 b 2.0.0 → 2.1.0 这一步没有完成，之后还有 1 步）"
+                message: "更新全局包：2 个已更新，1 个没有更新（b：error: could not compile `b`）"
                     .into(),
-                output: vec!["started".into(), "error: could not compile `b`".into()],
+                output: vec![
+                    "── 更新 b 2.0.0 → 2.1.0".into(),
+                    "started".into(),
+                    "error: could not compile `b`".into(),
+                ],
             })]
         );
 

@@ -63,6 +63,16 @@ impl Invocation {
         self.env.push((name.to_string(), value.into()));
         self
     }
+
+    /// Asks cargo to draw its progress bar whatever its output is.
+    ///
+    /// The bar is the one place cargo counts what is left of a build (`Building [  ] 12/25`), and
+    /// it draws it only to a terminal unless told otherwise. `always` is only taken together with
+    /// a width: without one cargo refuses to build at all, saying so.
+    pub fn reporting_progress(self) -> Self {
+        self.with_env("CARGO_TERM_PROGRESS_WHEN", "always")
+            .with_env("CARGO_TERM_PROGRESS_WIDTH", "100")
+    }
 }
 
 /// Runs `program` with `args` and waits for it to exit.
@@ -138,10 +148,23 @@ pub struct Running {
     output: Arc<Output>,
 }
 
+/// What a running command has written so far.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Written {
+    /// The lines kept, oldest first.
+    pub lines: Vec<String>,
+    /// How many lines have been written in all: those not in `lines` were dropped from the front
+    /// of the list to keep it short.
+    pub count: usize,
+}
+
 /// What a [`Running`] command has written, and how much of it may still be coming.
 struct Output {
     /// The lines so far, oldest first.
     lines: Mutex<Vec<String>>,
+    /// How many lines have been written in all, of which `lines` keeps the last
+    /// [`OUTPUT_LINES`].
+    written: AtomicUsize,
     /// How many of the command's output streams are still open.
     open: AtomicUsize,
 }
@@ -160,6 +183,7 @@ pub fn start(invocation: &Invocation) -> io::Result<Running> {
     let mut child = spawn(invocation)?;
     let output = Arc::new(Output {
         lines: Mutex::new(Vec::new()),
+        written: AtomicUsize::new(0),
         open: AtomicUsize::new(0),
     });
     let streams = Arc::downgrade(&output);
@@ -173,12 +197,16 @@ pub fn start(invocation: &Invocation) -> io::Result<Running> {
 
 impl Running {
     /// The lines the command has written so far, oldest first.
-    pub fn output(&self) -> Vec<String> {
-        self.output
+    pub fn output(&self) -> Written {
+        let lines = self
+            .output
             .lines
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .unwrap_or_else(PoisonError::into_inner);
+        Written {
+            lines: lines.clone(),
+            count: self.output.written.load(Ordering::Acquire),
+        }
     }
 
     /// `Ok(None)` while the command runs, then how it ended, every time it is asked.
@@ -273,6 +301,8 @@ fn keep_line(output: &Weak<Output>, bytes: Vec<u8>) {
         lines.remove(0);
     }
     lines.push(line);
+    // While the lines are held, so that no one reads fewer lines than were counted.
+    output.written.fetch_add(1, Ordering::Release);
 }
 
 // CREATE_NO_WINDOW: a GUI app owns no console, so without this every child flashes one.
@@ -411,7 +441,7 @@ mod tests {
 
         assert!(status.success());
         // Both streams feed one list, so only the order within a stream is fixed.
-        let output = command.output();
+        let output = command.output().lines;
         assert_eq!(output.last().map(String::as_str), Some("last"));
         assert!(output.contains(&"err".to_string()));
         assert_eq!(
@@ -422,6 +452,71 @@ mod tests {
             ["out", "last"]
         );
         assert_eq!(command.poll().unwrap(), Some(status));
+    }
+
+    #[test]
+    fn asking_cargo_for_its_progress_bar_always_comes_with_the_width_it_wants() {
+        // `always` on its own makes cargo refuse to build at all, saying a width is required.
+        assert_eq!(
+            Invocation::new("cargo", &["install", "fnm"]).reporting_progress(),
+            Invocation {
+                program: "cargo".into(),
+                args: vec!["install".into(), "fnm".into()],
+                directory: None,
+                env: vec![
+                    ("CARGO_TERM_PROGRESS_WHEN".into(), "always".into()),
+                    ("CARGO_TERM_PROGRESS_WIDTH".into(), "100".into()),
+                ],
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_writes_more_than_is_kept_still_says_how_many_lines_it_wrote() {
+        let command = Arc::new(
+            start(&Invocation::new(
+                "sh",
+                &[
+                    "-c",
+                    "i=0; while [ $i -lt 5100 ]; do i=$((i+1)); echo line$i; done",
+                ],
+            ))
+            .unwrap(),
+        );
+
+        wait_for_end(&command);
+
+        // The list drops its oldest lines once it is full, though what it counted of them is what
+        // says how far reading has got.
+        let written = command.output();
+        assert_eq!(written.count, 5_100);
+        assert_eq!(written.lines.len(), OUTPUT_LINES);
+        assert_eq!(written.lines.first().map(String::as_str), Some("line101"));
+        assert_eq!(written.lines.last().map(String::as_str), Some("line5100"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bar_drawn_again_and_again_comes_as_lines_of_their_own() {
+        // cargo redraws its bar with a carriage return, so every frame of it is a line to read.
+        let command = Arc::new(
+            start(&Invocation::new(
+                "sh",
+                &[
+                    "-c",
+                    "printf '    Building [=>  ] 1/25: a\r    Building [==>  ] 2/25: a\r'",
+                ],
+            ))
+            .unwrap(),
+        );
+
+        wait_for_end(&command);
+
+        assert_eq!(
+            command.output().lines,
+            ["Building [=>  ] 1/25: a", "Building [==>  ] 2/25: a"]
+        );
     }
 
     #[cfg(unix)]
@@ -439,7 +534,7 @@ mod tests {
         wait_for_end(&command);
 
         // Written just before exiting, so it was never there to be read while the command ran.
-        let output = command.output();
+        let output = command.output().lines;
         assert!(output.contains(&"first".to_string()), "{output:?}");
         assert!(output.contains(&"second".to_string()), "{output:?}");
     }
@@ -454,7 +549,7 @@ mod tests {
         wait_for_end(&command);
 
         assert!(started.elapsed() < DRAIN_TIME + Duration::from_secs(1));
-        assert_eq!(command.output(), ["started"]);
+        assert_eq!(command.output().lines, ["started"]);
     }
 
     #[cfg(unix)]
@@ -516,6 +611,6 @@ mod tests {
         let running = start(command)?;
         let running = Arc::new(running);
         wait_for_end(&running);
-        Ok(running.output().join("\n"))
+        Ok(running.output().lines.join("\n"))
     }
 }

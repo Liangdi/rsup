@@ -31,6 +31,8 @@ pub struct CratesPage {
     table: Entity<TableState<CratesDelegate>>,
     /// The crates picked in the table, to be brought up to date together.
     picked: BTreeSet<String>,
+    /// Whether only the crates the last check found a newer version for are in the table.
+    only_outdated: bool,
     #[allow(dead_code)]
     subscription: Subscription,
 }
@@ -48,6 +50,7 @@ impl CratesPage {
                     .col_resizable(false)
             }),
             picked: BTreeSet::new(),
+            only_outdated: false,
             subscription: cx.observe(state, |this, _, cx| this.sync_rows(cx)),
         };
         this.sync_rows(cx);
@@ -115,17 +118,24 @@ impl CratesPage {
                 .into_iter()
                 .flatten()
                 .filter(|krate| krate.matches(&state.query))
-                .map(|krate| Row {
-                    latest: state
+                .filter_map(|krate| {
+                    let latest = state
                         .crate_update(krate)
-                        .map(|update| update.latest.clone()),
-                    krate: krate.clone(),
+                        .map(|update| update.latest.clone());
+                    // Only the crates with a newer version, once that is asked for.
+                    (!self.only_outdated || latest.is_some()).then(|| Row {
+                        latest,
+                        krate: krate.clone(),
+                    })
                 })
                 .collect(),
             total: crates.map_or(0, |crates| crates.len()),
             query: state.query.trim().to_string(),
             loading: state.snapshot.is_none(),
             source_width,
+            only_outdated: self.only_outdated,
+            checked: matches!(state.crate_updates, Some(Loadable::Loaded(_))),
+            checking: matches!(state.crate_updates, Some(Loadable::Loading)),
         };
         self.table.update(cx, |table, cx| {
             *table.delegate_mut() = delegate;
@@ -156,6 +166,13 @@ impl CratesPage {
     fn check(&mut self, cx: &mut Context<Self>) {
         self.state
             .update(cx, |state, cx| state.check_crate_updates(cx));
+    }
+
+    /// Leaves only the crates with a newer version in the table, or brings them all back.
+    fn toggle_only_outdated(&mut self, only: bool, cx: &mut Context<Self>) {
+        self.only_outdated = only;
+        self.sync_rows(cx);
+        cx.notify();
     }
 
     /// Picks `name` to be brought up to date together with the other picked crates, or unpicks it.
@@ -230,11 +247,12 @@ impl Render for CratesPage {
         let total = table.delegate().total;
         let matched = table.delegate().rows.len();
         let filtering = !table.delegate().query.is_empty();
+        let only_outdated = self.only_outdated;
         let view = cx.entity();
 
         v_flex()
             .size_full()
-            .child(toolbar(state, self.picked.len(), cx))
+            .child(toolbar(state, self.picked.len(), only_outdated, cx))
             .child(
                 div()
                     .flex_1()
@@ -262,18 +280,32 @@ impl Render for CratesPage {
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(format!("共 {total} 个全局包"))
-                    .when(filtering, |this| this.child(format!("匹配 {matched} 个"))),
+                    .when(filtering || only_outdated, |this| {
+                        let shown = match (filtering, only_outdated) {
+                            (true, true) => format!("匹配且可更新的 {matched} 个"),
+                            (true, false) => format!("匹配 {matched} 个"),
+                            _ => format!("可更新的 {matched} 个"),
+                        };
+                        this.child(shown)
+                    }),
             )
             .into_any_element()
     }
 }
 
 /// The buttons above the table, with what the last check of the registries found beside them.
-fn toolbar(state: &RustState, picked: usize, cx: &Context<CratesPage>) -> impl IntoElement {
+fn toolbar(
+    state: &RustState,
+    picked: usize,
+    only_outdated: bool,
+    cx: &Context<CratesPage>,
+) -> impl IntoElement {
     let view = cx.entity();
     let busy = state.job().is_some();
     let outdated = state.outdated_crates().count();
     let checking = matches!(state.crate_updates, Some(Loadable::Loading));
+    // Which crates can be updated is only known once the registries were asked.
+    let checked = matches!(state.crate_updates, Some(Loadable::Loaded(_)));
     let mut lines: Vec<AnyElement> = Vec::new();
     match &state.crate_updates {
         None => {}
@@ -322,7 +354,7 @@ fn toolbar(state: &RustState, picked: usize, cx: &Context<CratesPage>) -> impl I
                             .small()
                             .label(format!("更新所选（{picked}）"))
                             .disabled(busy)
-                            .tooltip("逐个更新勾选的包，中途可以取消")
+                            .tooltip("逐个更新勾选的包，中途可以取消；其中一个失败，其余的照常更新")
                             .on_click(cx.listener(|this, _, _, cx| this.update_picked(cx))),
                     )
                 })
@@ -333,9 +365,30 @@ fn toolbar(state: &RustState, picked: usize, cx: &Context<CratesPage>) -> impl I
                             .outline()
                             .label(format!("全部更新（{outdated}）"))
                             .disabled(busy)
-                            .tooltip("逐个更新有新版本的包，中途可以取消")
+                            .tooltip(
+                                "逐个更新有新版本的包，中途可以取消；其中一个失败，其余的照常更新",
+                            )
                             .on_click(move |_, _, cx| {
                                 view.update(cx, |this, cx| this.update_all(cx))
+                            }),
+                    )
+                })
+                .child({
+                    let page = cx.entity();
+                    h_flex().h(px(24.)).items_center().child(
+                        Checkbox::new("only-outdated")
+                            .small()
+                            .label("只显示可更新的")
+                            .checked(only_outdated)
+                            .disabled(!checked)
+                            .tooltip(if checked {
+                                "只把可以更新到新版本的包留在列表里"
+                            } else {
+                                "检查更新之后，才知道哪些包可以更新"
+                            })
+                            .on_click(move |only: &bool, _, cx| {
+                                let only = *only;
+                                page.update(cx, |this, cx| this.toggle_only_outdated(only, cx))
                             }),
                     )
                 })
@@ -413,6 +466,12 @@ struct CratesDelegate {
     updating: Option<String>,
     /// The crates picked to be brought up to date together.
     picked: BTreeSet<String>,
+    /// Whether only the crates with a newer version are in the rows.
+    only_outdated: bool,
+    /// Whether the registries were asked, so that it is known which crates can be updated.
+    checked: bool,
+    /// Whether they are being asked right now.
+    checking: bool,
 }
 
 impl CratesDelegate {
@@ -427,6 +486,9 @@ impl CratesDelegate {
             busy: false,
             updating: None,
             picked: BTreeSet::new(),
+            only_outdated: false,
+            checked: false,
+            checking: false,
         }
     }
 
@@ -598,6 +660,40 @@ impl TableDelegate for CratesDelegate {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        // Asking for only the crates with a newer version leaves a reason of its own for the
+        // table to be empty.
+        if self.only_outdated {
+            if self.checking {
+                return widgets::empty_state(
+                    IconName::RefreshCw,
+                    "正在检查更新",
+                    "稍等片刻，正在向 registry 查询最新版本。",
+                );
+            }
+            if !self.checked {
+                return widgets::empty_state(
+                    IconName::RefreshCw,
+                    "还没有检查更新",
+                    "点上面的“检查更新”，看看哪些包可以更新。",
+                );
+            }
+            return if self.query.is_empty() {
+                widgets::empty_state(
+                    IconName::CircleCheck,
+                    "没有可更新的包",
+                    "上次检查时，安装的包都已是最新版本。",
+                )
+            } else {
+                widgets::empty_state(
+                    IconName::CircleCheck,
+                    "没有可更新的匹配包",
+                    format!(
+                        "名称或可执行文件包含“{}”的全局包里，还没有可以更新的。",
+                        self.query
+                    ),
+                )
+            };
+        }
         if self.query.is_empty() {
             widgets::empty_state(
                 IconName::SquareTerminal,
@@ -759,6 +855,20 @@ mod tests {
         cx.update(|cx| page.read(cx).picked.iter().cloned().collect())
     }
 
+    /// The crates the table shows, by name, in the order it shows them.
+    fn rows(page: &Entity<CratesPage>, cx: &mut TestAppContext) -> Vec<String> {
+        cx.update(|cx| {
+            page.read(cx)
+                .table
+                .read(cx)
+                .delegate()
+                .rows
+                .iter()
+                .map(|row| row.krate.name.clone())
+                .collect()
+        })
+    }
+
     /// What the table shows once it has settled: what the button that updates the picked crates
     /// says, when there is one, and whether the head of the pick column is checked, in between,
     /// and disabled.
@@ -892,6 +1002,68 @@ mod tests {
                 assert_eq!(window.find("update-picked").disabled(), Some(true));
             })
             .unwrap();
+
+        std::fs::remove_dir_all(&home).expect("to remove the fake toolchain");
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn only_the_crates_with_a_newer_version_are_left_in_the_table(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, page, state, home) = open(cx);
+        cx.run_until_parked();
+
+        // Every crate shows until it is asked for otherwise; starship has nothing newer to go to.
+        assert_eq!(rows(&page, cx), ["ripgrep", "just", "starship"]);
+        window
+            .update(cx, |_, window, _| {
+                assert_eq!(window.find("only-outdated").checked(), Some(false));
+                assert_ne!(window.find("only-outdated").disabled(), Some(true));
+            })
+            .unwrap();
+
+        // Only the two the check found a newer version for are left.
+        click(window, cx, "only-outdated");
+        assert_eq!(rows(&page, cx), ["ripgrep", "just"]);
+        window
+            .update(cx, |_, window, _| {
+                assert_eq!(window.find("only-outdated").checked(), Some(true));
+                assert!(window.try_find("uninstall/starship").is_none());
+            })
+            .unwrap();
+
+        // The search looks through what is left, not through the crates it hid.
+        state.update(cx, |state, cx| state.set_query("star".into(), cx));
+        assert_eq!(rows(&page, cx), Vec::<String>::new());
+        state.update(cx, |state, cx| state.set_query(String::new(), cx));
+        assert_eq!(rows(&page, cx), ["ripgrep", "just"]);
+
+        // All of them again, once it no longer is asked for.
+        click(window, cx, "only-outdated");
+        assert_eq!(rows(&page, cx), ["ripgrep", "just", "starship"]);
+        window
+            .update(cx, |_, window, _| {
+                assert_eq!(window.find("only-outdated").checked(), Some(false));
+            })
+            .unwrap();
+
+        // Which crates can be updated is not known until the registries were asked, so the switch
+        // has nothing to act on before that, and a crate that is brought up to date leaves the
+        // table as it is filtered.
+        state.update(cx, |state, cx| {
+            state.crate_updates = None;
+            cx.notify();
+        });
+        window
+            .update(cx, |_, window, cx| {
+                for _ in 0..3 {
+                    window.render_frame(cx);
+                }
+                assert_eq!(window.find("only-outdated").disabled(), Some(true));
+            })
+            .unwrap();
+        click(window, cx, "only-outdated");
+        assert_eq!(rows(&page, cx), ["ripgrep", "just", "starship"]);
 
         std::fs::remove_dir_all(&home).expect("to remove the fake toolchain");
     }

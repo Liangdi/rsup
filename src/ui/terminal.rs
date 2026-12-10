@@ -14,6 +14,7 @@ use gpui_kit::{
         label::Label,
         scroll::ScrollableElement as _,
         spinner::Spinner,
+        tag::Tag,
         v_flex,
     },
     div, list,
@@ -22,8 +23,8 @@ use gpui_kit::{
 };
 
 use super::{
-    state::{End, LogLine, Outcome, RustState, format_elapsed},
-    widgets::{self, ellipsis},
+    state::{End, JobProgress, LogLine, Outcome, RustState, format_elapsed},
+    widgets::{self, ellipsis, progress_bar},
 };
 
 /// How long a job has to run before the terminal comes up for it. A command that is over before
@@ -142,7 +143,7 @@ impl Render for TerminalView {
             // What the command that runs has written comes after the lines of those that ended.
             (
                 state.log.len() + job.map_or(0, |job| job.output().len()),
-                job.map(|job| (job.title(), job.elapsed())),
+                job.map(|job| job.report()),
                 // While a command runs, the last one that ended is not the one it belongs to.
                 if job.is_none() {
                     state
@@ -164,17 +165,35 @@ impl Render for TerminalView {
         let theme = cx.theme().clone();
         let working = running.is_some();
         let status = match (running, last) {
-            (Some((title, elapsed)), _) => h_flex()
+            (Some(progress), _) => h_flex()
                 .flex_1()
                 .min_w_0()
                 .gap_2()
                 .items_center()
                 .child(Spinner::new().xsmall())
-                .child(ellipsis(title))
+                .child(ellipsis(progress.title.clone()))
+                // How far it has got, as a bar: through the batch, and through the command it
+                // runs now when that one counts what is left of it.
+                .child(how_far(&progress, cx))
+                .when_some(progress.phase.clone(), |this, phase| {
+                    this.child(
+                        // As wide as it needs to be, up to a point: it is the title that gives
+                        // way when the header runs out of room.
+                        div()
+                            .flex_shrink_0()
+                            .max_w(px(160.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_color(theme.muted_foreground)
+                            .child(phase),
+                    )
+                })
                 .child(
                     div()
+                        .flex_shrink_0()
                         .font_family(theme.mono_font_family.clone())
-                        .child(format_elapsed(elapsed)),
+                        .child(format_elapsed(progress.elapsed)),
                 )
                 .into_any_element(),
             (None, Some((heading, end))) => h_flex()
@@ -304,6 +323,37 @@ impl Render for TerminalView {
                 }),
         )
     }
+}
+
+/// How far a job has got: a bar, how many of how many of its commands are done, and how many of
+/// them did not work.
+///
+/// A command that counts what is left of it, as cargo does while it builds, moves the bar on
+/// between one command of the batch and the next; how many of the build's units are done is in
+/// the phase beside it. The count of commands is left out when there is only the one, whose own
+/// count says more.
+fn how_far(progress: &JobProgress, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    h_flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_1p5()
+        .child(progress_bar("job-progress", progress.overall(), 96.))
+        .when(progress.total > 1, |this| {
+            this.child(
+                div()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("{}/{}", progress.done, progress.total)),
+            )
+        })
+        .when(progress.failed > 0, |this| {
+            this.child(
+                Tag::danger()
+                    .small()
+                    .child(format!("{} 个失败", progress.failed)),
+            )
+        })
+        .into_any_element()
 }
 
 /// One line of the terminal, as high as every other, since the list lays them out a line apart

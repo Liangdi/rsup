@@ -11,6 +11,7 @@ use gpui_kit::{
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
         group_box::GroupBox,
         h_flex,
+        progress::Progress,
         scroll::{Scrollable, ScrollableElement as _},
         spinner::Spinner,
         tag::Tag,
@@ -172,6 +173,16 @@ pub fn reveal_button(id: impl Into<ElementId>, path: &std::path::Path) -> Button
         .icon(Icon::new(IconName::FolderOpen))
         .tooltip("在文件管理器中显示")
         .on_click(move |_, _, cx| cx.reveal_path(&path))
+}
+
+/// How far something has got, drawn: a bar filled to `share` percent, or one that keeps moving
+/// while there is no telling how much of it is left.
+pub fn progress_bar(id: &'static str, share: Option<f32>, width: f32) -> impl IntoElement {
+    let bar = Progress::new(id).small().w(px(width));
+    match share {
+        Some(share) => bar.value(share),
+        None => bar.loading(true),
+    }
 }
 
 /// Text cut short with an ellipsis when it does not fit.

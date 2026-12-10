@@ -53,6 +53,8 @@ pub struct ProjectPage {
     table: Entity<TableState<DependenciesDelegate>>,
     /// The dependencies picked in the table, to be brought up to date together.
     picked: BTreeSet<String>,
+    /// Whether only the dependencies the last check found a newer version for are in the table.
+    only_outdated: bool,
     tree: Entity<TreeState>,
     /// The rows of the tree as it is shown, each under the last row before it that is less deep.
     /// A row's place among them is what the tree knows it by.
@@ -96,6 +98,7 @@ impl ProjectPage {
                     .col_resizable(false)
             }),
             picked: BTreeSet::new(),
+            only_outdated: false,
             tree,
             shown: Vec::new(),
             parents: Vec::new(),
@@ -187,6 +190,20 @@ impl ProjectPage {
             .unwrap_or_default();
         self.picked.retain(|name| known.contains(name.as_str()));
         let name_width = self.table.read(cx).delegate().name_width;
+        let checked = matches!(
+            state
+                .project
+                .as_ref()
+                .and_then(|open| open.updates.as_ref()),
+            Some(Loadable::Loaded(_))
+        );
+        let checking = matches!(
+            state
+                .project
+                .as_ref()
+                .and_then(|open| open.updates.as_ref()),
+            Some(Loadable::Loading)
+        );
         let delegate = DependenciesDelegate {
             page: cx.entity(),
             busy: state.job().is_some(),
@@ -211,11 +228,19 @@ impl ProjectPage {
                                 dependency: dependency.clone(),
                             }
                         })
+                        // Only the dependencies with a newer version, once that is asked for.
+                        .filter(|row| {
+                            !self.only_outdated || row.update.is_some() || row.latest.is_some()
+                        })
                         .collect()
                 })
                 .unwrap_or_default(),
+            total: project.map_or(0, |project| project.dependencies.len()),
             members: project.map_or(0, |project| project.members.len()),
             name_width,
+            only_outdated: self.only_outdated,
+            checked,
+            checking,
         };
         self.table.update(cx, |table, cx| {
             *table.delegate_mut() = delegate;
@@ -338,6 +363,13 @@ impl ProjectPage {
         } else {
             self.picked.extend(outdated);
         }
+        self.sync_rows(cx);
+        cx.notify();
+    }
+
+    /// Leaves only the dependencies with a newer version in the table, or brings them all back.
+    fn toggle_only_outdated(&mut self, only: bool, cx: &mut Context<Self>) {
+        self.only_outdated = only;
         self.sync_rows(cx);
         cx.notify();
     }
@@ -703,15 +735,25 @@ impl ProjectPage {
 
     /// The project's dependencies, which of them have a newer version, and what updates them.
     fn dependencies(&self, project: &Project, theme: &Theme, cx: &Context<Self>) -> AnyElement {
-        let (total, members) = {
+        let (total, shown, members) = {
             let table = self.table.read(cx);
-            (table.delegate().rows.len(), table.delegate().members)
+            (
+                table.delegate().total,
+                table.delegate().rows.len(),
+                table.delegate().members,
+            )
         };
+        let only_outdated = self.only_outdated;
         let view = cx.entity();
         v_flex()
             .size_full()
             .min_h_0()
-            .child(toolbar(self.state.read(cx), self.picked.len(), cx))
+            .child(toolbar(
+                self.state.read(cx),
+                self.picked.len(),
+                only_outdated,
+                cx,
+            ))
             .child(
                 div()
                     .flex_1()
@@ -743,6 +785,9 @@ impl ProjectPage {
                     .child(format!("直接依赖 {total} 个"))
                     .when(members > 1, |this| {
                         this.child(format!("工作区 {members} 个包"))
+                    })
+                    .when(only_outdated, |this| {
+                        this.child(format!("有更新的 {shown} 个"))
                     })
                     .child(match &project.lock {
                         Some(lock) => format!("Cargo.lock 共 {} 个包", lock.len()),
@@ -971,7 +1016,12 @@ fn name_runs(name: &str, query: &str, theme: &Theme) -> Vec<AnyElement> {
 }
 
 /// The buttons above the table, with what the last check of the registries found beside them.
-fn toolbar(state: &RustState, picked: usize, cx: &Context<ProjectPage>) -> AnyElement {
+fn toolbar(
+    state: &RustState,
+    picked: usize,
+    only_outdated: bool,
+    cx: &Context<ProjectPage>,
+) -> AnyElement {
     let busy = state.job().is_some();
     let outdated = state.outdated_dependencies().count();
     let checked = state
@@ -979,6 +1029,8 @@ fn toolbar(state: &RustState, picked: usize, cx: &Context<ProjectPage>) -> AnyEl
         .as_ref()
         .and_then(|open| open.updates.as_ref());
     let checking = matches!(checked, Some(Loadable::Loading));
+    // Which dependencies have a newer version is only known once the registries were asked.
+    let known = matches!(checked, Some(Loadable::Loaded(_)));
     let mut lines: Vec<AnyElement> = Vec::new();
     match checked {
         None => {}
@@ -1030,7 +1082,7 @@ fn toolbar(state: &RustState, picked: usize, cx: &Context<ProjectPage>) -> AnyEl
                             .small()
                             .label(format!("更新所选（{picked}）"))
                             .disabled(busy)
-                            .tooltip("逐个执行 cargo update -p，中途可以取消")
+                            .tooltip("逐个执行 cargo update -p，中途可以取消；其中一个失败，其余的照常更新")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let picked: Vec<String> =
                                     this.picked.iter().cloned().collect();
@@ -1052,6 +1104,30 @@ fn toolbar(state: &RustState, picked: usize, cx: &Context<ProjectPage>) -> AnyEl
                                 .update(cx, |state, cx| state.update_every_dependency(cx))
                         })),
                 )
+                .child({
+                    let page = cx.entity();
+                    h_flex()
+                        .h(px(24.))
+                        .items_center()
+                        .child(
+                            Checkbox::new("only-outdated-dependencies")
+                                .small()
+                                .label("只显示有更新的")
+                                .checked(only_outdated)
+                                .disabled(!known)
+                                .tooltip(if known {
+                                    "只把有新版本的依赖留在列表里，包括版本要求之外的新版本"
+                                } else {
+                                    "检查更新之后，才知道哪些依赖有新版本"
+                                })
+                                .on_click(move |only: &bool, _, cx| {
+                                    let only = *only;
+                                    page.update(cx, |this, cx| {
+                                        this.toggle_only_outdated(only, cx)
+                                    })
+                                }),
+                        )
+                })
                 .child(div().flex_1().min_w_0().child(first)),
         )
         .children(lines)
@@ -1123,6 +1199,8 @@ struct Row {
 /// What the table shows: the project's dependencies, and how many packages ask for them.
 struct DependenciesDelegate {
     rows: Vec<Row>,
+    /// How many dependencies the project has, whether they are in the rows or not.
+    total: usize,
     members: usize,
     /// How wide the page is, minus the fixed columns; the 名称 column is laid out to it.
     name_width: f32,
@@ -1134,18 +1212,29 @@ struct DependenciesDelegate {
     updating: Option<String>,
     /// The dependencies picked to be brought up to date together.
     picked: BTreeSet<String>,
+    /// Whether only the dependencies with a newer version are in the rows.
+    only_outdated: bool,
+    /// Whether the registries were asked, so that it is known which dependencies have a newer
+    /// version.
+    checked: bool,
+    /// Whether they are being asked right now.
+    checking: bool,
 }
 
 impl DependenciesDelegate {
     fn empty(page: Entity<ProjectPage>) -> Self {
         Self {
             rows: Vec::new(),
+            total: 0,
             members: 0,
             name_width: MIN_NAME_WIDTH,
             page,
             busy: false,
             updating: None,
             picked: BTreeSet::new(),
+            only_outdated: false,
+            checked: false,
+            checking: false,
         }
     }
 
@@ -1369,6 +1458,29 @@ impl TableDelegate for DependenciesDelegate {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        // Asking for only the dependencies with a newer version leaves a reason of its own for
+        // the table to be empty.
+        if self.only_outdated && self.total > 0 {
+            if self.checking {
+                return widgets::empty_state(
+                    IconName::RefreshCw,
+                    "正在检查更新",
+                    "稍等片刻，正在向 registry 查询最新版本。",
+                );
+            }
+            if !self.checked {
+                return widgets::empty_state(
+                    IconName::RefreshCw,
+                    "还没有检查更新",
+                    "点上面的“检查更新”，看看哪些依赖有新版本。",
+                );
+            }
+            return widgets::empty_state(
+                IconName::CircleCheck,
+                "没有可更新的依赖",
+                "上次检查时，项目依赖的包都已是最新版本。",
+            );
+        }
         widgets::empty_state(
             CatalogIcon::Package,
             "项目没有直接依赖",
@@ -1510,6 +1622,20 @@ mod tests {
         cx.update(|cx| page.read(cx).picked.iter().cloned().collect())
     }
 
+    /// The dependencies the table shows, by name, in the order it shows them.
+    fn rows(page: &Entity<ProjectPage>, cx: &mut TestAppContext) -> Vec<String> {
+        cx.update(|cx| {
+            page.read(cx)
+                .table
+                .read(cx)
+                .delegate()
+                .rows
+                .iter()
+                .map(|row| row.dependency.name.clone())
+                .collect()
+        })
+    }
+
     /// What the table shows once it has settled: what the button that updates the picked
     /// dependencies says, when there is one.
     fn button(window: AnyWindowHandle, cx: &mut TestAppContext) -> Option<String> {
@@ -1617,6 +1743,76 @@ mod tests {
             })
             .unwrap();
         assert!(cell.right() <= table.right(), "{cell:?} is past {table:?}");
+
+        std::fs::remove_dir_all(&home).expect("to remove the fake toolchain");
+    }
+
+    #[gpui_kit::test]
+    #[cfg(unix)]
+    fn only_the_dependencies_with_a_newer_version_are_left_in_the_table(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, page, state, home) = open(cx);
+        cx.run_until_parked();
+
+        // Every dependency shows until it is asked for otherwise; anyhow and serde have newer
+        // versions, serde one outside what the project asks for as well.
+        assert_eq!(
+            rows(&page, cx),
+            ["anyhow", "pathdep", "serde", "tool", "old"]
+        );
+        window
+            .update(cx, |_, window, _| {
+                assert_eq!(
+                    window.find("only-outdated-dependencies").checked(),
+                    Some(false)
+                );
+            })
+            .unwrap();
+
+        click(window, cx, "only-outdated-dependencies");
+        assert_eq!(rows(&page, cx), ["anyhow", "serde"]);
+        window
+            .update(cx, |_, window, _| {
+                assert_eq!(
+                    window.find("only-outdated-dependencies").checked(),
+                    Some(true)
+                );
+                assert!(window.try_find("members/1").is_some());
+                assert!(window.try_find("members/3").is_none());
+            })
+            .unwrap();
+
+        // All of them again, once it no longer is asked for.
+        click(window, cx, "only-outdated-dependencies");
+        assert_eq!(
+            rows(&page, cx),
+            ["anyhow", "pathdep", "serde", "tool", "old"]
+        );
+
+        // Which dependencies have a newer version is not known until the registries were asked,
+        // so the switch has nothing to act on before that.
+        state.update(cx, |state, cx| {
+            if let Some(open) = state.project.as_mut() {
+                open.updates = None;
+            }
+            cx.notify();
+        });
+        window
+            .update(cx, |_, window, cx| {
+                for _ in 0..3 {
+                    window.render_frame(cx);
+                }
+                assert_eq!(
+                    window.find("only-outdated-dependencies").disabled(),
+                    Some(true)
+                );
+            })
+            .unwrap();
+        click(window, cx, "only-outdated-dependencies");
+        assert_eq!(
+            rows(&page, cx),
+            ["anyhow", "pathdep", "serde", "tool", "old"]
+        );
 
         std::fs::remove_dir_all(&home).expect("to remove the fake toolchain");
     }
