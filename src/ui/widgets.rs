@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use gpui_kit::{
-    AnyElement, App, Div, ElementId, Entity, SharedString, Stateful, Window,
+    AnyElement, App, Div, ElementId, Entity, Pixels, SharedString, Stateful, Window,
     component::{
         ActiveTheme, Icon, IconName, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -98,6 +98,10 @@ pub fn failure(message: &str) -> AnyElement {
     .into_any_element()
 }
 
+/// How tall one line of a note is. A mark that starts a line of text is centred in a box this
+/// tall so that it sits on that line and not above it.
+pub const LINE: Pixels = px(20.);
+
 /// How seriously a line under a toolbar is to be taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
@@ -140,8 +144,16 @@ pub fn note(
         .gap_2()
         .text_sm()
         .text_color(color)
-        .child(mark)
-        .child(div().flex_1().min_w_0().child(text.into()))
+        // The mark sits on the first line of the text: it is centred in a box as tall as a line,
+        // and every line of the text is that tall, so the two line up whatever size the text is.
+        .child(div().h(LINE).flex().items_center().child(mark))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .line_height(LINE)
+                .child(text.into()),
+        )
         .into_any_element()
 }
 

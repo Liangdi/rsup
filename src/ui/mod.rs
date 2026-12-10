@@ -18,6 +18,7 @@ use gpui_kit::{
         ActiveTheme, Collapsible, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
         Theme, ThemeMode, TitleBar, WindowExt,
         button::{Button, ButtonVariants as _},
+        clipboard::Clipboard,
         empty::EmptyContent,
         h_flex,
         input::{Input, InputEvent, InputState},
@@ -751,11 +752,18 @@ impl Workbench {
     }
 }
 
-/// A dialog that says why a command failed, with everything it wrote.
+/// A dialog that says why a command failed, with everything it wrote, and a button that takes it
+/// away to be pasted somewhere else.
 fn show_failure(window: &mut Window, cx: &mut App, message: &str, output: &[String]) {
     let theme = cx.theme().clone();
     let message = message.to_string();
     let output = output.to_vec();
+    // What the button copies: what went wrong, then what the command wrote.
+    let taken = if output.is_empty() {
+        message.clone()
+    } else {
+        format!("{message}\n\n{}", output.join("\n"))
+    };
     window.open_dialog(cx, move |dialog, _, _| {
         dialog
             .title(tr!("dialog.failure.title"))
@@ -767,8 +775,26 @@ fn show_failure(window: &mut Window, cx: &mut App, message: &str, output: &[Stri
                             .items_start()
                             .gap_2()
                             .text_color(theme.danger)
-                            .child(Icon::new(IconName::CircleAlert).small())
-                            .child(message.clone()),
+                            // The mark sits on the line the message begins with, as it does in a
+                            // note under a toolbar.
+                            .child(
+                                div()
+                                    .id("failure-mark")
+                                    .test_support()
+                                    .h(widgets::LINE)
+                                    .flex()
+                                    .items_center()
+                                    .child(Icon::new(IconName::CircleAlert).small()),
+                            )
+                            .child(
+                                div()
+                                    .id("failure-message")
+                                    .test_support()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .line_height(widgets::LINE)
+                                    .child(message.clone()),
+                            ),
                     )
                     .child(
                         Label::new(tr!("dialog.failure.output", lines = output.len()))
@@ -790,12 +816,23 @@ fn show_failure(window: &mut Window, cx: &mut App, message: &str, output: &[Stri
                     ),
             )
             .footer(
-                h_flex().w_full().justify_end().child(
-                    Button::new("close-failure")
-                        .small()
-                        .label(tr!("common.close"))
-                        .on_click(|_, window, cx| window.close_dialog(cx)),
-                ),
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Clipboard::new("copy-failure")
+                            .small()
+                            .label(tr!("common.copy"))
+                            .value(taken.clone())
+                            .tooltip(tr!("dialog.failure.copy")),
+                    )
+                    .child(
+                        Button::new("close-failure")
+                            .small()
+                            .label(tr!("common.close"))
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
             )
     });
 }
@@ -988,6 +1025,63 @@ mod tests {
     fn terminal_body(window: &mut Window, cx: &mut App) -> Option<Bounds<Pixels>> {
         window.render_frame(cx);
         window.try_find("terminal-log").map(|found| found.bounds())
+    }
+
+    #[gpui_kit::test]
+    fn a_failure_can_be_taken_away_and_its_mark_holds_the_first_line(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _workbench) = open(cx, Vec::new());
+        window
+            .update(cx, |_, window, cx| {
+                show_failure(
+                    window,
+                    cx,
+                    "cargo update 失败",
+                    &[
+                        "error: no such package".to_string(),
+                        "help: see above".to_string(),
+                    ],
+                )
+            })
+            .unwrap();
+
+        let (mark, message) = window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                (
+                    window.try_find("failure-mark").map(|found| found.bounds()),
+                    window
+                        .try_find("failure-message")
+                        .map(|found| found.bounds()),
+                )
+            })
+            .unwrap();
+        let (mark, message) = (
+            mark.expect("the mark shows"),
+            message.expect("the message shows"),
+        );
+        let off = (f32::from(mark.center().y)
+            - (f32::from(message.top()) + f32::from(widgets::LINE) / 2.0))
+            .abs();
+        assert!(
+            off <= 1.0,
+            "the mark sits {off} points off the middle of the message's first line"
+        );
+
+        let copied = window
+            .update(cx, |_, window, cx| {
+                window.click("copy-failure", cx);
+                cx.read_from_clipboard()
+                    .and_then(|item| match item.entries.first() {
+                        Some(gpui_kit::ClipboardEntry::String(text)) => Some(text.text.clone()),
+                        _ => None,
+                    })
+            })
+            .unwrap();
+        assert_eq!(
+            copied.as_deref(),
+            Some("cargo update 失败\n\nerror: no such package\nhelp: see above")
+        );
     }
 
     #[gpui_kit::test]
