@@ -68,7 +68,9 @@ commit_parsers = [
     { message = "^refactor", group = "<!-- 2 -->🚜 Refactor" },
     { message = "^style", group = "<!-- 5 -->🎨 Styling" },
     { message = "^test", group = "<!-- 6 -->🧪 Testing" },
-    { message = "^chore\\(release\\): prepare for", skip = true },
+    # Every commit that is only about releasing, whatever cargo-release words it: preparing for a
+    # release, publishing to a registry, repairing the tooling that does it.
+    { message = "^chore\\(release\\):", skip = true },
     # What cargo-release calls the commit of a release, which would otherwise be listed as a change.
     { message = "^chore: Release", skip = true },
     { message = "^chore\\(deps.*\\)", skip = true },

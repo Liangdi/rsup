@@ -7,10 +7,6 @@
 ### 🐛 Bug Fixes
 
 - Line the mark of a message up with its first line, and let a failure be copied
-
-### ⚙️ Miscellaneous Tasks
-
-- *(release)* Publish to crates.io itself, and repair the justfile
 ## [0.1.3] - 2026-12-10
 
 ### 🚀 Features
