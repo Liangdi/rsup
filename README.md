@@ -11,12 +11,12 @@
   <a href="https://github.com/Liangdi/rsup/blob/main/LICENSE"><img src="https://img.shields.io/crates/l/rsup?style=flat-square" alt="License: MIT"></a>
 </p>
 
-> rsup is a lightweight native GUI for the local Rust development environment: toolchains, `cargo install`ed crates, registry mirrors and registry tokens, and the Cargo project it is opened in. It is built with Rust and GPUI.
-> This README is in Chinese; the interface itself speaks Chinese and English, and switches in the sidebar.
+> rsup is a lightweight native GUI for the local Rust development environment: toolchains, `cargo install`ed crates, registry mirrors and registry tokens, and the Cargo project it is opened in. It is built with Rust and GPUI, and also offers a CLI to check and update global packages and project dependencies without opening a window.
+> This README is in Chinese; the interface and CLI speak Chinese and English, and the language switches in the sidebar.
 
 ## 简介
 
-rsup 是一个用 Rust 和 GPUI（[gpui-kit](https://crates.io/crates/gpui-kit)）编写的桌面应用，用来查看和管理本地的 Rust 开发环境：
+rsup 是一个用 Rust 和 GPUI（[gpui-kit](https://crates.io/crates/gpui-kit)）编写的桌面应用，同时提供命令行模式，用来查看和管理本地的 Rust 开发环境：
 
 - **当前项目**：所在 Cargo 项目的版本、依赖和依赖树
 - **工具链**：rustup 安装的工具链、组件和编译目标
@@ -109,6 +109,27 @@ Notification::warning(tr!("notice.cancelled", subject = job.subject));
 ```
 
 加一种语言：在 `locales/` 放一份同名词条的 TOML，再把它加进 `src/i18n.rs` 的 `LANGUAGES`。测试要求两份文件的 key 和占位符一一对应，漏掉一条会直接失败。
+
+## 命令行
+
+不带参数运行 `rsup` 打开图形界面；带子命令时直接在终端里工作，不打开窗口。命令行输出同样遵循 `~/.rsup/language` 的中英文设置。
+
+```sh
+rsup check                  # 检查全局包与当前目录所在 Cargo 项目的依赖，有更新时询问是否继续
+rsup update                 # 直接更新全局包与当前项目的依赖
+rsup check --global         # 只检查全局包（-g）
+rsup update --project       # 只更新当前项目的依赖（-p）
+rsup check -y               # 检查后自动确认更新，不询问
+rsup check /path/to/project # 指定项目目录
+rsup help                   # 查看完整用法（-h、--help）
+rsup --version              # 查看版本号（-V）
+```
+
+`check` 和 `update` 默认同时覆盖全局包与当前项目依赖；不在 Cargo 项目里时只查全局包，用 `-p` 明确要求项目则会报错。检查通过各包所在的 registry 稀疏索引（含镜像源与登录 token）查询版本，输出 `名称 当前版本 -> 新版本` 以及检查、跳过和失败的统计；有查询失败时以非零状态退出。
+
+如果存在可更新项且终端可交互，`check` 会提示 `是否现在执行上述更新？[y/N] `，输入 `y`、`yes` 或 `是` 即沿用本次检查结果执行更新，不会重复查询 registry；其他输入只保留检查结果。非交互终端（如管道、脚本）不会提示，需要自动更新时使用 `-y` / `--yes`。
+
+更新沿用图形界面的规则：全局包按原来的安装参数（registry、features、profile、target）逐个执行 `cargo install`，项目依赖逐个执行 `cargo update -p`，只改 `Cargo.lock`；其中一个失败不会中断，最后汇总失败项并以非零状态退出。超出 `Cargo.toml` 版本要求的新版本只作提示，CLI 不会自动改写清单文件。
 
 ## 安装
 

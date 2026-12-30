@@ -117,6 +117,19 @@ pub fn run_within(invocation: &Invocation, timeout: Duration) -> io::Result<Comm
     })
 }
 
+/// Runs `invocation` in the caller's own terminal, so its output and progress bar appear as they
+/// happen. Used by the command line, where there is a terminal to write to.
+pub fn run_inheriting(invocation: &Invocation) -> io::Result<ExitStatus> {
+    let mut command = Command::new(&invocation.program);
+    command.args(&invocation.args).stdin(Stdio::null());
+    if let Some(directory) = &invocation.directory {
+        command.current_dir(directory);
+    }
+    command.envs(invocation.env.iter().map(|(name, value)| (name, value)));
+    hide_console_window(&mut command);
+    command.status()
+}
+
 fn spawn(invocation: &Invocation) -> io::Result<Child> {
     let mut command = Command::new(&invocation.program);
     command

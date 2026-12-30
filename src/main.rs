@@ -1,3 +1,4 @@
+mod cli;
 mod core;
 mod i18n;
 mod ui;
@@ -26,15 +27,26 @@ impl gpui_kit::AssetSource for AppAssets {
     }
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     // The language the interface speaks, before anything is drawn in it.
     i18n::init();
-    gpui_kit::application().with_assets(AppAssets).run(|cx| {
-        gpui_kit::init(cx);
-        #[cfg(target_os = "macos")]
-        show_dock_icon();
-        ui::open(cx);
-    });
+    let args: Vec<String> = std::env::args().collect();
+    match cli::parse(&args[1..]) {
+        Ok(Some(command)) => cli::run(command),
+        Ok(None) => {
+            gpui_kit::application().with_assets(AppAssets).run(|cx| {
+                gpui_kit::init(cx);
+                #[cfg(target_os = "macos")]
+                show_dock_icon();
+                ui::open(cx);
+            });
+            std::process::ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("{message}\n\n{}", cli::usage());
+            std::process::ExitCode::from(2)
+        }
+    }
 }
 
 /// macOS takes an app's icon from its bundle, so an executable run on its own has none.
