@@ -114,7 +114,8 @@ impl RegistryPage {
             window,
             cx,
         );
-        // The fields are new, so what they say is listened for on the new ones.
+        // The fields are new, so the old subscriptions are dropped and the new ones listened for.
+        self.subscriptions.clear();
         self.watch_fields(window, cx);
     }
 

@@ -112,15 +112,19 @@ pub enum Tone {
 }
 
 /// A field made again so that its placeholder is said in the language in use now, with what was
-/// typed in it kept: a placeholder is part of the field, made with it, and cannot be changed.
+/// typed in it and whether it is masked kept: a placeholder is part of the field, made with it,
+/// and cannot be changed.
 pub fn relabel(
     input: &mut Entity<InputState>,
     placeholder: impl Into<SharedString>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let typed = input.read(cx).value().to_string();
-    *input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+    let (typed, masked) = {
+        let state = input.read(cx);
+        (state.value().to_string(), state.presentation().is_masked())
+    };
+    *input = cx.new(|cx| InputState::new(window, cx).masked(masked).placeholder(placeholder));
     if !typed.is_empty() {
         input.update(cx, |input, cx| input.set_value(typed, window, cx));
     }
@@ -236,4 +240,45 @@ pub fn centered(content: impl IntoElement, cx: &App) -> AnyElement {
         .text_color(cx.theme().muted_foreground)
         .child(content)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{TestAppContext, px, size};
+
+    use super::*;
+
+    struct Field(Entity<InputState>);
+
+    impl Render for Field {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn relabel_keeps_the_mask_and_what_was_typed(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, field) = crate::ui::test_support::open_window(
+            cx,
+            size(px(400.), px(300.)),
+            |window, cx| {
+                let input =
+                    cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("old"));
+                cx.new(|_| Field(input))
+            },
+        );
+        window
+            .update(cx, |_, window, cx| {
+                let mut input = field.read(cx).0.clone();
+                input.update(cx, |input, cx| input.set_value("secret-token", window, cx));
+                assert!(input.read(cx).presentation().is_masked());
+
+                relabel(&mut input, "new", window, cx);
+
+                assert!(input.read(cx).presentation().is_masked());
+                assert_eq!(input.read(cx).value().as_ref(), "secret-token");
+            })
+            .unwrap();
+    }
 }

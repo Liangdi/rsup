@@ -70,7 +70,8 @@ pub fn newer(version: &str, installed: &str) -> bool {
 pub struct Availability {
     /// The newest release the requirement admits; `None` when there is none.
     pub compatible: Option<String>,
-    /// The newest release there is, when the requirement does not admit it.
+    /// The newest stable release there is, when the requirement does not admit it. Unlike
+    /// `compatible`, this is not filtered by the project's rustc.
     pub latest: Option<String>,
 }
 
@@ -102,9 +103,11 @@ pub fn availability(
     let Some(compatible) = compatible else {
         return Ok(Availability::default());
     };
-    let whole = releases.iter().filter(|release| {
-        !release.yanked && release.version.pre.is_empty() && buildable(release, msrv)
-    });
+    // `latest` is what the registry has, whatever rustc the project asks for: it is only a hint
+    // that a release beyond the requirement exists, not one cargo would pick under `msrv`.
+    let whole = releases
+        .iter()
+        .filter(|release| !release.yanked && release.version.pre.is_empty());
     let latest =
         newest(whole).filter(|latest| latest.cmp_precedence(compatible) == Ordering::Greater);
     Ok(Availability {
@@ -353,10 +356,11 @@ mod tests {
     fn a_release_the_project_s_rustc_cannot_build_is_passed_over_unless_it_is_all_there_is() {
         let index = "1.0.200@1.60 1.0.229@1.75 2.0.1@1.75";
 
-        // A project that builds with rustc 1.70 is offered what 1.70 can build.
+        // A project that builds with rustc 1.70 is offered what 1.70 can build, while the newest
+        // release in the registry is still reported as `latest` for the requirement hint.
         assert_eq!(
             available(index, "^1.0", Some("1.70")),
-            found(Some("1.0.200"), None)
+            found(Some("1.0.200"), Some("2.0.1"))
         );
         // One that says nothing of its rustc, or has a new enough one, is offered the newest.
         assert_eq!(

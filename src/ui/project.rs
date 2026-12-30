@@ -71,6 +71,9 @@ pub struct ProjectPage {
     filter: Entity<InputState>,
     #[allow(dead_code)]
     subscriptions: Vec<Subscription>,
+    /// Subscriptions to the filter field, which is rebuilt when the language changes.
+    #[allow(dead_code)]
+    field_subscriptions: Vec<Subscription>,
 }
 
 /// What the tree was last built of.
@@ -109,6 +112,7 @@ impl ProjectPage {
             with_dev: true,
             filter,
             subscriptions: Vec::new(),
+            field_subscriptions: Vec::new(),
         };
         this.subscriptions
             .push(cx.observe(state, |this, _, cx| this.sync(cx)));
@@ -135,7 +139,7 @@ impl ProjectPage {
 
     /// What the filter says as it is typed: the tree shows the rows it matches.
     fn watch_filter(&mut self, cx: &mut Context<Self>) {
-        self.subscriptions.push(
+        self.field_subscriptions.push(
             cx.subscribe(&self.filter, |this, _, event: &InputEvent, cx| {
                 if let InputEvent::Change = event {
                     this.sync_tree(cx);
@@ -725,7 +729,8 @@ impl ProjectPage {
             window,
             cx,
         );
-        // The field is new, so what it says is listened for on the new one.
+        // The field is new, so the old subscription is dropped and the new one listened for.
+        self.field_subscriptions.clear();
         self.watch_filter(cx);
         self.sync_tree(cx);
     }

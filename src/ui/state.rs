@@ -1268,7 +1268,9 @@ impl RustState {
     /// a command that does not work puts them back, so that a failed upgrade leaves the project as
     /// it was.
     pub fn upgrade(&mut self, upgrade: Upgrade, cx: &mut Context<Self>) {
-        if upgrade.items.is_empty() {
+        // Never rewrite Cargo.toml when another job is already running: `run` would refuse to
+        // start and nothing would consume (and revert) the rewritten manifests.
+        if upgrade.items.is_empty() || self.job.is_some() {
             return;
         }
         let Some((cargo, project)) = self.ready_project() else {
@@ -1340,7 +1342,7 @@ impl RustState {
                 tr!("state.upgrade.many_done", count = many.len()),
             ),
         };
-        self.run(
+        if !self.run(
             Task {
                 subject,
                 done,
@@ -1349,7 +1351,9 @@ impl RustState {
             },
             SUCCESS,
             cx,
-        );
+        ) {
+            project::manifest::revert(&std::mem::take(&mut self.written));
+        }
     }
 
     /// Brings every package of the open project's lock file up to date, as far as the manifests
@@ -1745,9 +1749,10 @@ impl RustState {
     /// it.
     ///
     /// One job changes the installation at a time: rustup would make the others wait anyway.
-    fn run(&mut self, task: Task, success_codes: &'static [i32], cx: &mut Context<Self>) {
+    /// Starts the first step of `task`, returning whether it was started.
+    fn run(&mut self, task: Task, success_codes: &'static [i32], cx: &mut Context<Self>) -> bool {
         if self.job.is_some() {
-            return;
+            return false;
         }
         let Task {
             subject,
@@ -1757,7 +1762,7 @@ impl RustState {
         } = task;
         let mut steps: VecDeque<Step> = steps.into();
         let Some(step) = steps.pop_front() else {
-            return;
+            return false;
         };
         let now = Instant::now();
         self.log.push(LogLine::Heading(step.heading.clone()));
@@ -1802,6 +1807,7 @@ impl RustState {
             }
         })
         .detach();
+        true
     }
 
     /// Records how the job's command ended. Returns whether the job goes on with its next command.
@@ -3242,5 +3248,84 @@ mod tests {
             events.read_with(cx, |events, _| events.last().cloned()),
             Some(Event::JobEnded(Outcome::Failed { .. }))
         ));
+    }
+
+    /// A job that stands in for one already running: no command is spawned from it.
+    fn busy_job() -> Job {
+        Job {
+            subject: String::new(),
+            done: String::new(),
+            output: Vec::new(),
+            step: Step {
+                heading: String::new(),
+                target: None,
+                invocation: Invocation::new("true", &[]),
+            },
+            steps: VecDeque::new(),
+            finished: 0,
+            failed: Vec::new(),
+            progress: Progress::default(),
+            parsed: 0,
+            command: None,
+            success_codes: SUCCESS,
+            cancelled: false,
+            after: After::Upgrade,
+            started: Instant::now(),
+            step_started: Instant::now(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn an_upgrade_waits_until_the_running_job_is_over_before_writing_manifests(
+        cx: &mut TestAppContext,
+    ) {
+        let home = fake_installation();
+        let (state, _events) = with_project(cx, &home);
+        let root = std::env::temp_dir().join(format!("rsup-upgrade-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let manifest = root.join("Cargo.toml");
+        let content = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde = \"1.0\"\n";
+        std::fs::write(&manifest, content).unwrap();
+
+        state.update(cx, |state, cx| {
+            let info = match &state.project.as_ref().unwrap().info {
+                Loadable::Loaded(info) => info,
+                _ => panic!("the test project is loaded"),
+            };
+            let dependency = info
+                .project
+                .as_ref()
+                .unwrap()
+                .dependencies
+                .iter()
+                .find(|dependency| dependency.name == "serde")
+                .unwrap()
+                .clone();
+            state.job = Some(busy_job());
+            state.upgrade(
+                Upgrade {
+                    items: vec![UpgradeItem {
+                        dependency,
+                        target: "1.0.229".into(),
+                        requirement: Some(("1.0".into(), "1.0.229".into())),
+                        pinned: false,
+                    }],
+                    changes: vec![project::manifest::Change {
+                        manifest: manifest.clone(),
+                        table: vec!["dependencies".into()],
+                        key: "serde".into(),
+                        before: "1.0".into(),
+                        after: "1.0.229".into(),
+                    }],
+                    refused: Vec::new(),
+                },
+                cx,
+            );
+        });
+
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), content);
+        state.read_with(cx, |state, _| assert!(state.written.is_empty()));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

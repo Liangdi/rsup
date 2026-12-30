@@ -36,6 +36,9 @@ pub struct ToolchainsPage {
     rejected: Option<String>,
     #[allow(dead_code)]
     subscriptions: Vec<Subscription>,
+    /// Subscriptions to the install field, which is rebuilt when the language changes.
+    #[allow(dead_code)]
+    field_subscriptions: Vec<Subscription>,
 }
 
 impl ToolchainsPage {
@@ -49,6 +52,7 @@ impl ToolchainsPage {
             install,
             rejected: None,
             subscriptions: vec![cx.observe(state, |this, _, cx| this.load_expanded(cx))],
+            field_subscriptions: Vec::new(),
         };
         this.watch_install(window, cx);
         this
@@ -57,7 +61,7 @@ impl ToolchainsPage {
     /// What the install field says as it is typed: a name that was refused is judged again, and
     /// one that is finished is installed.
     fn watch_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.subscriptions.push(cx.subscribe_in(
+        self.field_subscriptions.push(cx.subscribe_in(
             &self.install,
             window,
             |this, _, event: &InputEvent, window, cx| match event {
@@ -80,7 +84,8 @@ impl ToolchainsPage {
             window,
             cx,
         );
-        // The field is new, so what it says is listened for on the new one.
+        // The field is new, so the old subscription is dropped and the new one listened for.
+        self.field_subscriptions.clear();
         self.watch_install(window, cx);
     }
 

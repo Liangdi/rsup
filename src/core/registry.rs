@@ -208,6 +208,8 @@ fn token(
         entry(table, registry)?
             .get("token")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
             .map(str::to_string)
     };
     match saved(credentials) {
@@ -310,12 +312,19 @@ pub fn check_index(index: &str) -> Result<(), String> {
 /// Saves `token` as the token of `registry` (`None` is crates.io) in the token file. A token kept
 /// in the configuration goes, so that the one saved is the one cargo finds.
 pub fn save_token(cargo_home: &Path, registry: Option<&str>, token: &str) -> io::Result<Files> {
-    let config = config_toml::remove_token(cargo_home, registry)?;
+    // A broken configuration stops before anything is written.
+    let config_path = config_toml::cargo_file(cargo_home, "config");
+    let config_content = config_toml::read_or_empty(&config_path)?;
+    config_toml::validate(&config_content)
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+    // Write the new token first: clearing the old one from config.toml before this succeeds could
+    // lose it if the token file cannot be written.
     let path = config_toml::cargo_file(cargo_home, "credentials");
     let current = config_toml::read_or_empty(&path)?;
     let mut document = parse(&current)?;
     set(&mut document, registry, token)?;
     let credentials = store(&path, &document.to_string())?;
+    let config = config_toml::remove_token(cargo_home, registry)?;
     Ok(Files {
         credentials: Some(credentials),
         config,
@@ -325,10 +334,12 @@ pub fn save_token(cargo_home: &Path, registry: Option<&str>, token: &str) -> io:
 /// Takes the token of `registry` (`None` is crates.io) out of the token file and out of the
 /// configuration. A file that holds none is left as it is.
 pub fn remove_token(cargo_home: &Path, registry: Option<&str>) -> io::Result<Files> {
-    let config = config_toml::remove_token(cargo_home, registry)?;
+    // Read and parse the token file before touching the configuration, so a broken one cannot
+    // leave the old token in config.toml deleted.
     let path = config_toml::cargo_file(cargo_home, "credentials");
     let current = config_toml::read_or_empty(&path)?;
     let mut document = parse(&current)?;
+    let config = config_toml::remove_token(cargo_home, registry)?;
     let content = match unset(&mut document, registry) {
         Some(content) => content,
         None => {
@@ -552,6 +563,19 @@ mod tests {
             Token::InConfig("in-config-8888".into())
         );
         assert_eq!(only_config[0].token.tail(), "8888");
+    }
+
+    #[test]
+    fn an_empty_token_in_the_token_file_does_not_hide_one_in_the_configuration() {
+        let credentials = table("[registry]\ntoken = \"\"\n[registries.acme]\ntoken = \"  \"\n");
+        let config = table(
+            "[registry]\ntoken = \"in-config-8888\"\n[registries.acme]\nindex = \"sparse+https://acme.example.com/\"\ntoken = \"in-config-7777\"\n",
+        );
+
+        let found = registries(Some(&credentials), Some(&config));
+
+        assert_eq!(found[0].token, Token::InConfig("in-config-8888".into()));
+        assert_eq!(found[1].token, Token::InConfig("in-config-7777".into()));
     }
 
     #[test]
@@ -896,6 +920,23 @@ mod tests {
             io::ErrorKind::InvalidInput
         );
         assert_eq!(names_in(&home), ["config.toml"]);
+
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_failed_token_save_or_removal_keeps_the_old_token_in_the_configuration() {
+        let home = temp_cargo_home("broken-credentials");
+        fs::write(home.join("config.toml"), DOCUMENTED).unwrap();
+        fs::write(credentials_path(&home), "[registry\n").unwrap();
+
+        assert!(save_token(&home, None, "cio_abcdefgh1234").is_err());
+        assert_eq!(written_in(&home, "config.toml"), DOCUMENTED);
+        assert_eq!(written_in(&home, "credentials.toml"), "[registry\n");
+
+        assert!(remove_token(&home, None).is_err());
+        assert_eq!(written_in(&home, "config.toml"), DOCUMENTED);
+        assert_eq!(written_in(&home, "credentials.toml"), "[registry\n");
 
         fs::remove_dir_all(home).unwrap();
     }

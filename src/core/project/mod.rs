@@ -434,13 +434,17 @@ pub fn describe(root: &Path, snapshot: &Snapshot) -> Info {
 }
 
 /// The Cargo configuration a project is built with: the installation's own, under whatever
-/// `.cargo/config.toml` lies between the project and the root of the file system.
+/// `.cargo/config.toml` (or the older `.cargo/config`) lies between the project and the root of
+/// the file system.
 pub fn configuration(root: &Path, global: Option<&toml::Table>) -> Option<toml::Table> {
     let mut config = global.cloned();
     let mut dirs: Vec<&Path> = root.ancestors().collect();
     dirs.reverse();
     for dir in dirs {
-        let Ok(content) = std::fs::read_to_string(dir.join(".cargo").join("config.toml")) else {
+        let cargo = dir.join(".cargo");
+        let Ok(content) = std::fs::read_to_string(cargo.join("config.toml"))
+            .or_else(|_| std::fs::read_to_string(cargo.join("config")))
+        else {
             continue;
         };
         let Ok(table) = content.parse::<toml::Table>() else {
@@ -831,6 +835,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(configuration(&project, Some(&global)), Some(global));
+
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn the_legacy_cargo_config_of_a_project_is_read_when_there_is_no_config_toml() {
+        let home = scratch("legacy-config");
+        let project = home.join("app");
+        fs::create_dir_all(project.join(".cargo")).unwrap();
+
+        fs::write(
+            project.join(".cargo").join("config"),
+            "[source.crates-io]\nreplace-with = 'tuna'\n[source.tuna]\nregistry = \"sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/\"\n",
+        )
+        .unwrap();
+        let config = configuration(&project, None).unwrap();
+        assert_eq!(
+            config_toml::crates_io_index(&config).as_deref(),
+            Some("https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/")
+        );
+
+        // `config.toml` takes precedence where both exist, as it does for cargo.
+        fs::write(
+            project.join(".cargo").join("config.toml"),
+            "[source.crates-io]\nreplace-with = 'rsproxy'\n[source.rsproxy]\nregistry = \"sparse+https://rsproxy.cn/index/\"\n",
+        )
+        .unwrap();
+        let config = configuration(&project, None).unwrap();
+        assert_eq!(
+            config_toml::crates_io_index(&config).as_deref(),
+            Some("https://rsproxy.cn/index/")
+        );
 
         fs::remove_dir_all(home).unwrap();
     }

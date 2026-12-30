@@ -30,7 +30,10 @@ impl gpui_kit::AssetSource for AppAssets {
 fn main() -> std::process::ExitCode {
     // The language the interface speaks, before anything is drawn in it.
     i18n::init();
-    let args: Vec<String> = std::env::args().collect();
+    // `args()` panics on a non-UTF-8 argument; a path on Unix need not be UTF-8.
+    let args: Vec<String> = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     match cli::parse(&args[1..]) {
         Ok(Some(command)) => cli::run(command),
         Ok(None) => {

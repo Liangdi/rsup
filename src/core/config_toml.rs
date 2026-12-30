@@ -208,15 +208,22 @@ pub fn crates_io_source(table: &toml::Table) -> Option<String> {
 /// wants it, and the index it wrote down, `sparse+…` or a git address. `None` when the
 /// configuration defines no registry there.
 pub fn registry_at<'a>(table: &'a toml::Table, url: &str) -> Option<(&'a str, &'a str)> {
+    let url = url.trim_end_matches('/');
+    let found = |written: &str| {
+        // `sparse+` and `registry+` name the kind of index in front of its address.
+        let written = written
+            .strip_prefix("sparse+")
+            .or_else(|| written.strip_prefix("registry+"))
+            .unwrap_or(written);
+        written.trim_end_matches('/') == url
+    };
     table
         .get("registries")
         .and_then(Value::as_table)?
         .iter()
         .find_map(|(name, registry)| {
             let index = registry.get("index").and_then(Value::as_str)?;
-            // `sparse+` and `registry+` name the kind of index in front of its address.
-            let found = index.split_once('+').map_or(index, |(_, address)| address) == url;
-            found.then_some((name.as_str(), index))
+            found(index).then_some((name.as_str(), index))
         })
 }
 
@@ -813,8 +820,17 @@ registry = "sparse+https://rsproxy.cn/index/"
             registry_at(&config, "https://rsproxy.cn/index/"),
             Some(("rsproxy-sparse", "sparse+https://rsproxy.cn/index/"))
         );
+        // A trailing slash on either side does not keep them from being the same index.
+        assert_eq!(
+            registry_at(&config, "https://rsproxy.cn/index"),
+            Some(("rsproxy-sparse", "sparse+https://rsproxy.cn/index/"))
+        );
         assert_eq!(
             registry_at(&config, "https://git.example.com/index"),
+            Some(("company", "https://git.example.com/index"))
+        );
+        assert_eq!(
+            registry_at(&config, "https://git.example.com/index/"),
             Some(("company", "https://git.example.com/index"))
         );
         // A source replacement is not a registry to install from by name.
@@ -1067,7 +1083,7 @@ linker = "ld"
             Some(path.with_file_name("config.toml.bak").as_path())
         );
         assert_eq!(
-            fs::read_to_string(&written.backup.unwrap()).unwrap(),
+            fs::read_to_string(written.backup.unwrap()).unwrap(),
             DOCUMENTED
         );
         assert_eq!(
