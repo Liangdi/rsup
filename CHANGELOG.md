@@ -1,3 +1,12 @@
+## [0.1.6] - 2026-12-30
+
+### 🐛 Bug Fixes
+
+- Harden CLI input, token handling and upgrade guards
+
+### ⚙️ Miscellaneous Tasks
+
+- Update cargo lock
 ## [0.1.5] - 2026-12-30
 
 ### 🚀 Features

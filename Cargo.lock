@@ -6322,7 +6322,7 @@ dependencies = [
 
 [[package]]
 name = "rsup"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anycms-i18n",
  "embed-resource",
