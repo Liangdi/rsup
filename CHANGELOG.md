@@ -1,3 +1,8 @@
+## [0.1.5] - 2026-12-30
+
+### 🚀 Features
+
+- Check and update global packages and project dependencies in the CLI
 ## [0.1.4] - 2026-12-10
 
 ### 🚀 Features
