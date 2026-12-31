@@ -17,7 +17,7 @@ use std::{
 use semver::{Comparator, Op, Version, VersionReq};
 use toml_edit::{DocumentMut, Item, TableLike};
 
-use super::{Dependency, Project};
+use super::{Dependency, Kind, Project};
 use crate::tr;
 
 /// The tables of a manifest cargo reads dependencies from, in the order it looks at them.
@@ -80,21 +80,28 @@ pub fn changes(
     })?;
     let mut changes: Vec<Change> = Vec::new();
     let mut inherited: Vec<String> = Vec::new();
+    // The names the workspace keeps the dependency under in `[workspace.dependencies]`: its own,
+    // unless renamed there with `package`. A member inherits it under that name, so the member
+    // asks for nothing recognizable by the dependency's own name alone.
+    let aliases = workspace_aliases(project, dependency);
     for member in project
         .members
         .iter()
         .filter(|member| dependency.members.contains(&member.name))
     {
         let doc = read(&member.manifest)?;
-        let found = entries(&doc, dependency, &[]);
+        let found = entries(&doc, dependency, &[], &aliases);
         let mut here = matched(&found, dependency);
+        // Even where the member also writes a requirement of its own somewhere, an entry that
+        // takes the workspace's requirement names it too: the workspace manifest changes with
+        // the members.
+        inherited.extend(
+            found
+                .iter()
+                .filter(|found| found.inherited)
+                .map(|found| found.key.clone()),
+        );
         if here.is_empty() {
-            inherited.extend(
-                found
-                    .iter()
-                    .filter(|found| found.inherited)
-                    .map(|found| found.key.clone()),
-            );
             continue;
         }
         for found in here.drain(..) {
@@ -125,6 +132,7 @@ pub fn changes(
             &doc,
             dependency,
             &["workspace".to_string(), "dependencies".to_string()],
+            &aliases,
         );
         let here: Vec<Found> = found
             .into_iter()
@@ -273,13 +281,20 @@ fn write_one(manifest: &Path, changes: &[&Change]) -> Result<Option<Applied>, St
     }))
 }
 
-/// Writes `text` where `path` is, through a file beside it, so that a manifest is never left half
-/// written.
+/// Writes `text` where `path` is, through a file beside it of a name no other write uses, with
+/// the permissions the manifest had, synced before it takes its place, so that a manifest is
+/// never left half written.
 fn store(path: &Path, text: &str) -> std::io::Result<()> {
-    let beside = path.with_extension("toml.rsup");
-    fs::write(&beside, text)?;
-    fs::rename(&beside, path)?;
-    Ok(())
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::metadata(path)
+            .ok()
+            .map(|meta| meta.permissions().mode() & 0o777)
+    };
+    #[cfg(not(unix))]
+    let mode = None;
+    crate::core::config_toml::write_new(path, text, mode)
 }
 
 fn read(path: &Path) -> Result<DocumentMut, String> {
@@ -308,9 +323,36 @@ fn table_at<'a>(doc: &'a mut DocumentMut, path: &[String]) -> Option<&'a mut dyn
     item.as_table_like_mut()
 }
 
+/// The names `[workspace.dependencies]` uses for `dependency`: none when no entry stands for it.
+fn workspace_aliases(project: &Project, dependency: &Dependency) -> Vec<String> {
+    let manifest = project.workspace_root.join("Cargo.toml");
+    let Ok(doc) = read(&manifest) else {
+        return Vec::new();
+    };
+    let Some(table) = doc
+        .get("workspace")
+        .and_then(Item::as_table_like)
+        .and_then(|workspace| workspace.get("dependencies"))
+        .and_then(Item::as_table_like)
+    else {
+        return Vec::new();
+    };
+    table
+        .iter()
+        .filter(|(key, item)| names(key, item, dependency, &[]))
+        .map(|(key, _)| key.to_string())
+        .filter(|key| key != &dependency.name)
+        .collect()
+}
+
 /// Every entry named `dependency` in the dependency tables of `doc`, plus those under `only` when
-/// it is given.
-fn entries(doc: &DocumentMut, dependency: &Dependency, only: &[String]) -> Vec<Found> {
+/// it is given. `aliases` are the other names an entry may go by.
+fn entries(
+    doc: &DocumentMut,
+    dependency: &Dependency,
+    only: &[String],
+    aliases: &[String],
+) -> Vec<Found> {
     let mut tables: Vec<(Vec<String>, &dyn TableLike)> = Vec::new();
     if only.is_empty() {
         for name in TABLES {
@@ -347,7 +389,7 @@ fn entries(doc: &DocumentMut, dependency: &Dependency, only: &[String]) -> Vec<F
     let mut found = Vec::new();
     for (path, table) in tables {
         for (key, item) in table.iter() {
-            if !names(key, item, dependency) {
+            if !names(key, item, dependency, aliases) {
                 continue;
             }
             let text = requirement(item);
@@ -374,10 +416,10 @@ fn table_at_read<'a>(doc: &'a DocumentMut, path: &[String]) -> Option<&'a dyn Ta
     item.as_table_like()
 }
 
-/// Whether the entry under `key` is the crate `dependency` names, under its own name or renamed
-/// with `package`.
-fn names(key: &str, item: &Item, dependency: &Dependency) -> bool {
-    if key == dependency.name {
+/// Whether the entry under `key` is the crate `dependency` names, under its own name, under an
+/// alias of the workspace table, or renamed with `package`.
+fn names(key: &str, item: &Item, dependency: &Dependency, aliases: &[String]) -> bool {
+    if key == dependency.name || aliases.iter().any(|alias| alias == key) {
         return true;
     }
     item.as_table_like()
@@ -411,14 +453,38 @@ fn matched(found: &[Found], dependency: &Dependency) -> Vec<Found> {
         .collect();
     if same.is_empty() {
         // Cargo spells the requirement its own way, and that spelling may be unparsable as it was
-        // written: the entries that name one are still the ones meant.
+        // written: the entries that name one in the tables the dependency is used in are still the
+        // ones meant, where entries for another use of it are not.
         return found
             .iter()
-            .filter(|found| found.text.is_some())
+            .filter(|found| {
+                found.text.is_some()
+                    && dependency
+                        .kinds
+                        .iter()
+                        .any(|kind| used_in(*kind, &found.table))
+            })
             .cloned()
             .collect();
     }
     same
+}
+
+/// Whether a dependency used as `kind` is written in the table `table` names. The workspace table
+/// is not one of these: what it writes is inherited by the members, not used by it.
+fn used_in(kind: Kind, table: &[String]) -> bool {
+    if table.first().map(String::as_str) == Some("workspace") {
+        return false;
+    }
+    matches!(
+        (kind, table.last().map(String::as_str)),
+        (Kind::Normal, Some("dependencies"))
+            | (Kind::Dev, Some("dev-dependencies" | "dev_dependencies"))
+            | (
+                Kind::Build,
+                Some("build-dependencies" | "build_dependencies")
+            )
+    )
 }
 
 /// Whether two spellings of a requirement ask for the same versions.
@@ -533,6 +599,7 @@ mod tests {
             dependencies: Vec::new(),
             lock: None,
             msrv: None,
+            resolver: super::super::Resolver::Three,
         }
     }
 
@@ -589,6 +656,30 @@ mod tests {
                 "{text} → {version}"
             );
         }
+    }
+
+    /// When cargo's spelling of a requirement matches no entry as written, the entry meant is the
+    /// one in the table the dependency is used in, not another entry for the same crate.
+    #[test]
+    fn what_matches_no_requirement_as_written_is_narrowed_to_the_use_it_is_for() {
+        let root = scratch("narrowed");
+        written(
+            &root,
+            "app",
+            "[package]\nname = \"app\"\n\n[dependencies]\nserde = \"1.0\"\n\n[dev-dependencies]\nserde = \"2.0\"\n",
+        );
+        let project = project(&root, vec![package(&root, "app")]);
+        let dependency = dependency("serde", "^1", &["app"]);
+
+        let changes = changes(&project, &dependency, "2.0.1").unwrap();
+        assert_eq!(changes.len(), 1, "only the normal dependency is changed");
+        assert_eq!(changes[0].table, vec!["dependencies".to_string()]);
+        assert_eq!(
+            (changes[0].before.as_str(), changes[0].after.as_str()),
+            ("1.0", "2.0")
+        );
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// The requirements that pin a version, and those that only say what is asked for, are told
@@ -757,6 +848,49 @@ mod tests {
         );
         // The members still ask the workspace for it.
         assert!(read_back(&root, "one").contains("serde.workspace = true"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A member that both inherits the requirement and writes one of its own, and a workspace that
+    /// keeps the dependency under a name of its own: the workspace manifest is written as well.
+    #[test]
+    fn an_inherited_requirement_is_written_beside_a_direct_one_and_under_a_renamed_key() {
+        let root = scratch("inherited-mixed");
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"one\"]\n\n[workspace.dependencies]\nserde = \"1.0\"\nmy_serde = { package = \"serde\", version = \"1.0\" }\n",
+        )
+        .unwrap();
+        written(
+            &root,
+            "one",
+            "[package]\nname = \"one\"\n\n[dependencies]\nserde.workspace = true\nmy_serde = { workspace = true }\n\n[target.'cfg(unix)'.dependencies]\nserde = \"1.0\"\n",
+        );
+        let project = project(&root, vec![package(&root, "one")]);
+        let dependency = dependency("serde", "^1.0", &["one"]);
+
+        let changes = changes(&project, &dependency, "2.0.1").unwrap();
+
+        // The member's own entry and both entries of the workspace table.
+        assert_eq!(changes.len(), 3, "{changes:?}");
+        let workspace_manifest = root.join("Cargo.toml");
+        let member_manifest = root.join("one").join("Cargo.toml");
+        let written = |manifest: &std::path::Path, key: &str| {
+            changes
+                .iter()
+                .any(|change| change.manifest == manifest && change.key == key)
+        };
+        assert!(written(&workspace_manifest, "serde"), "{changes:?}");
+        assert!(written(&workspace_manifest, "my_serde"), "{changes:?}");
+        assert!(written(&member_manifest, "serde"), "{changes:?}");
+        apply(&changes).unwrap();
+        let workspace = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+        assert!(workspace.contains("serde = \"2.0\""), "{workspace}");
+        assert!(
+            workspace.contains("my_serde = { package = \"serde\", version = \"2.0\" }"),
+            "{workspace}"
+        );
+        assert!(read_back(&root, "one").contains("serde = \"2.0\""));
         fs::remove_dir_all(root).unwrap();
     }
 

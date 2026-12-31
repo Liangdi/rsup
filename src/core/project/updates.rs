@@ -37,6 +37,100 @@ impl DependencyUpdate {
             .as_deref()
             .filter(|compatible| newer(compatible, locked))
     }
+
+    /// How far this can take `dependency`, while the lock file still holds the version that was
+    /// asked about; `None` when it has nowhere newer to go.
+    pub fn reach_for<'a>(&'a self, dependency: &'a Dependency) -> Option<Reach<'a>> {
+        let admitted = dependency
+            .locked
+            .as_deref()
+            .and_then(|locked| self.update_for(locked));
+        match (admitted, self.latest.as_deref()) {
+            (Some(next), _) => Some(Reach::Update(next)),
+            (None, Some(latest)) => Some(Reach::Upgrade(latest)),
+            (None, None) => None,
+        }
+    }
+}
+
+/// What is said before updating the dependency called `name` from `locked` to `next`.
+pub fn update_heading(name: &str, locked: &str, next: &str) -> String {
+    tr!(
+        "state.deps.update.heading",
+        name = name,
+        locked = locked,
+        next = next
+    )
+}
+
+/// What is said once the dependency called `name` has been updated.
+pub fn update_done(name: &str) -> String {
+    tr!("state.deps.update.done", name = name)
+}
+
+/// What is said when the dependency called `name` could not be updated, and why.
+pub fn update_failed(name: &str, reason: &str) -> String {
+    tr!("state.deps.update.failed", name = name, reason = reason)
+}
+
+/// How far the last check can take a dependency, while its lock file still holds the version the
+/// registry was asked about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach<'a> {
+    /// To a newer version its requirement admits: an update reaches it.
+    Update(&'a str),
+    /// To a newer version its requirement does not admit: only an upgrade that changes the
+    /// requirement reaches it.
+    Upgrade(&'a str),
+}
+
+/// The dependencies the last check found a newer version for that an update reaches, with the
+/// version it takes them to, in the order they are listed.
+pub fn outdated<'a>(
+    dependencies: &'a [Dependency],
+    updates: &'a [DependencyUpdate],
+) -> impl Iterator<Item = (&'a Dependency, &'a DependencyUpdate, &'a str)> {
+    reachable(dependencies, updates, |reach| match reach {
+        Reach::Update(next) => Some(next),
+        Reach::Upgrade(_) => None,
+    })
+}
+
+/// The dependencies the last check found a newer version for that only an upgrade of the
+/// requirement reaches, with that version, in the order they are listed.
+pub fn beyond<'a>(
+    dependencies: &'a [Dependency],
+    updates: &'a [DependencyUpdate],
+) -> impl Iterator<Item = (&'a Dependency, &'a DependencyUpdate, &'a str)> {
+    reachable(dependencies, updates, |reach| match reach {
+        Reach::Upgrade(latest) => Some(latest),
+        Reach::Update(_) => None,
+    })
+}
+
+/// The dependencies the last check found somewhere newer to go, in the order they are listed.
+pub fn upgradable<'a>(
+    dependencies: &'a [Dependency],
+    updates: &'a [DependencyUpdate],
+) -> impl Iterator<Item = (&'a Dependency, &'a DependencyUpdate)> {
+    dependencies.iter().filter_map(move |dependency| {
+        let update = updates.iter().find(|update| update.is_about(dependency))?;
+        update.reach_for(dependency).map(|_| (dependency, update))
+    })
+}
+
+/// The dependencies the last check found somewhere newer to go, with the version that takes them
+/// there, picked by `which`: the ones an update reaches, or the ones only an upgrade reaches.
+fn reachable<'a>(
+    dependencies: &'a [Dependency],
+    updates: &'a [DependencyUpdate],
+    which: impl Fn(Reach<'a>) -> Option<&'a str>,
+) -> impl Iterator<Item = (&'a Dependency, &'a DependencyUpdate, &'a str)> {
+    dependencies.iter().filter_map(move |dependency| {
+        let update = updates.iter().find(|update| update.is_about(dependency))?;
+        let next = which(update.reach_for(dependency)?)?;
+        Some((dependency, update, next))
+    })
 }
 
 /// What asking the registries found.
@@ -46,6 +140,10 @@ pub struct DependencyUpdates {
     pub found: Vec<DependencyUpdate>,
     /// How many dependencies were asked about.
     pub checked: usize,
+    /// How many of those answered: they were asked and what their registries list could be read.
+    /// A dependency that could not be asked at all is not among them, and neither is one whose
+    /// answer failed.
+    pub answered: usize,
     /// How many were passed over because no registry has them.
     pub skipped: usize,
     /// The dependencies that could not be asked about, each with the reason.
@@ -152,22 +250,30 @@ pub fn check(
         }
     }
     found.checked = asked.len();
+    // Cargo keeps to the packages' `rust-version` only under the third resolver; under the
+    // second, which is what the 2021 edition uses, an update would pass an older rustc by.
+    let msrv = project
+        .msrv
+        .as_ref()
+        .filter(|_| project.resolver.keeps_msrv());
     let answers = crate_updates::ask_indexes(
         &asked.iter().map(|(_, ask)| ask.clone()).collect::<Vec<_>>(),
         config,
     )?;
     for ((dependency, _), answer) in asked.iter().zip(answers) {
-        let answer = answer.and_then(|releases| {
-            availability(&releases, &dependency.requirement, project.msrv.as_ref())
-        });
+        let answer =
+            answer.and_then(|releases| availability(&releases, &dependency.requirement, msrv));
         match answer {
-            Ok(available) => found.found.push(DependencyUpdate {
-                name: dependency.name.clone(),
-                requirement: dependency.requirement.clone(),
-                locked: dependency.locked.clone(),
-                compatible: available.compatible,
-                latest: available.latest,
-            }),
+            Ok(available) => {
+                found.answered += 1;
+                found.found.push(DependencyUpdate {
+                    name: dependency.name.clone(),
+                    requirement: dependency.requirement.clone(),
+                    locked: dependency.locked.clone(),
+                    compatible: available.compatible,
+                    latest: available.latest,
+                });
+            }
             Err(reason) => found.failed.push((dependency.name.clone(), reason)),
         }
     }
@@ -208,14 +314,16 @@ fn where_to_ask(
 pub fn update(cargo: &Cargo, project: &Project, dependency: &Dependency) -> Invocation {
     let mut invocation = cargo.invocation(&["update"]);
     let mut args = Vec::new();
-    // A package the lock file holds several versions of has to be told which of them are meant.
-    let versions = project.locked_versions(dependency);
-    let several = versions.len() > 1
-        || project
-            .lock
-            .as_ref()
-            .is_some_and(|lock| lock.versions_of(&dependency.name).len() > 1);
-    let targets: Vec<String> = if several && !versions.is_empty() {
+    // A package the lock file holds several versions of has to be told which of them are meant:
+    // every version from the dependency's source is brought forward, those only a transitive
+    // package uses among them.
+    let mut versions = project.locked_versions(dependency);
+    if let Some(lock) = project.lock.as_ref() {
+        versions.extend(lock.versions_of_dependency(dependency));
+        versions.sort_by(|a, b| super::newer_first(a, b).unwrap_or(Ordering::Equal));
+        versions.dedup();
+    }
+    let targets: Vec<String> = if versions.len() > 1 {
         versions
             .iter()
             .map(|version| format!("{}@{version}", dependency.name))
@@ -462,6 +570,7 @@ source = "sparse+https://git.example.com/cargo/"
                     .expect("to read the lock file")
             }),
             msrv: None,
+            resolver: super::super::Resolver::Three,
         }
     }
 
@@ -567,10 +676,11 @@ source = "sparse+https://git.example.com/cargo/"
             update(&cargo, &with_lock, &dependency("anyhow", &["app"])).args,
             ["update", "-p", "anyhow"]
         );
-        // Several: each version the project uses is named, oldest first.
+        // Several: every version the lock file holds from its source is named, oldest first,
+        // including one that only another package uses.
         assert_eq!(
             update(&cargo, &with_lock, &dependency("serde", &["app"])).args,
-            ["update", "-p", "serde@1.0.219"]
+            ["update", "-p", "serde@1.0.200", "-p", "serde@1.0.219"]
         );
         assert_eq!(
             update(&cargo, &with_lock, &dependency("serde", &["app", "lib"])).args,
@@ -614,5 +724,51 @@ source = "sparse+https://git.example.com/cargo/"
                 .with_env("RUSTC", "/toolchain/bin/rustc")
                 .in_directory("/work/ws")
         );
+    }
+
+    #[test]
+    fn a_dependency_is_offered_as_an_update_or_as_an_upgrade() {
+        let mut within = dependency("anyhow", &["app"]);
+        within.locked = Some("1.0.100".into());
+        let mut beyond_requirement = dependency("serde", &["app"]);
+        beyond_requirement.locked = Some("1.0.200".into());
+        let mut current = dependency("quote", &["app"]);
+        current.locked = Some("1.0.40".into());
+        let update = |name: &str, locked: Option<&str>, compatible: &str, latest: Option<&str>| {
+            DependencyUpdate {
+                name: name.into(),
+                requirement: "^1".into(),
+                locked: locked.map(str::to_string),
+                compatible: Some(compatible.into()),
+                latest: latest.map(str::to_string),
+            }
+        };
+        let updates = [
+            update("anyhow", Some("1.0.100"), "1.0.105", Some("2.0.1")),
+            update("serde", Some("1.0.200"), "1.0.200", Some("2.0.1")),
+            update("quote", Some("1.0.40"), "1.0.40", None),
+        ];
+        let dependencies = [within, beyond_requirement, current];
+
+        let offered: Vec<_> = outdated(&dependencies, &updates)
+            .map(|(dependency, _, next)| (dependency.name.as_str(), next))
+            .collect();
+        assert_eq!(offered, [("anyhow", "1.0.105")]);
+
+        let beyond_requirement: Vec<_> = beyond(&dependencies, &updates)
+            .map(|(dependency, _, latest)| (dependency.name.as_str(), latest))
+            .collect();
+        assert_eq!(beyond_requirement, [("serde", "2.0.1")]);
+
+        let possible: Vec<_> = upgradable(&dependencies, &updates)
+            .map(|(dependency, _)| dependency.name.as_str())
+            .collect();
+        assert_eq!(possible, ["anyhow", "serde"]);
+
+        // Once the lock file has moved on from what was asked about, nothing is offered.
+        let moved = [dependency("anyhow", &["app"])];
+        assert_eq!(outdated(&moved, &updates).count(), 0);
+        assert_eq!(beyond(&moved, &updates).count(), 0);
+        assert_eq!(upgradable(&moved, &updates).count(), 0);
     }
 }

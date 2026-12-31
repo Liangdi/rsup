@@ -185,17 +185,27 @@ fn directory(dir: &Dir, id: &'static str, cx: &App) -> AnyElement {
 fn disk_usage(snapshot: &Snapshot, disk: &DiskUsage, cx: &App) -> impl IntoElement {
     section(
         tr!("overview.disk.label"),
-        DescriptionList::new()
-            .label_width(px(170.))
-            .item(
-                label(cx, "RUSTUP_HOME", tr!("overview.disk.rustup")),
-                size_row(&snapshot.paths.rustup_home.path, disk.rustup_home, cx),
-                3,
+        v_flex()
+            .gap_2()
+            .child(
+                DescriptionList::new()
+                    .label_width(px(170.))
+                    .item(
+                        label(cx, "RUSTUP_HOME", tr!("overview.disk.rustup")),
+                        size_row(&snapshot.paths.rustup_home.path, disk.rustup_home, cx),
+                        3,
+                    )
+                    .item(
+                        label(cx, "CARGO_HOME", tr!("overview.disk.cargo")),
+                        size_row(&snapshot.paths.cargo_home.path, disk.cargo_home, cx),
+                        3,
+                    ),
             )
-            .item(
-                label(cx, "CARGO_HOME", tr!("overview.disk.cargo")),
-                size_row(&snapshot.paths.cargo_home.path, disk.cargo_home, cx),
-                3,
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr!("overview.disk.estimate")),
             ),
     )
 }

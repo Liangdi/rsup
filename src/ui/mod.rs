@@ -63,6 +63,57 @@ const TERMINAL_HEIGHT: Pixels = px(280.);
 /// draws its own.
 const TITLE: &str = "rsup";
 
+// The icons the UI asks for that the component bundle does not carry, `X` and `Eraser` among
+// them: an icon served by nothing is drawn as nothing at all, with no sign that it is missing.
+gpui_kit::assets::icon_assets!(PageIcons, [Eraser, KeyRound, ListTree, Package, Trash, X]);
+
+/// The icons of the pages: those few, then the component's own.
+pub(crate) struct AppAssets;
+
+impl gpui_kit::AssetSource for AppAssets {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if let Some(bytes) = PageIcons.load(path)? {
+            return Ok(Some(bytes));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<gpui_kit::SharedString>> {
+        let mut paths = gpui_kit::assets::Assets.list(path)?;
+        paths.extend(PageIcons.list(path)?);
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+}
+
+/// Starts the application and opens the window, on the project in `directory` when one was named
+/// on the command line.
+pub fn launch(directory: Option<PathBuf>) {
+    gpui_kit::application().with_assets(AppAssets).run(|cx| {
+        gpui_kit::init(cx);
+        #[cfg(target_os = "macos")]
+        show_dock_icon();
+        open(cx, directory);
+    });
+}
+
+/// macOS takes an app's icon from its bundle, so an executable run on its own has none.
+#[cfg(target_os = "macos")]
+fn show_dock_icon() {
+    use objc2::{AnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let data = NSData::with_bytes(include_bytes!("../../assets/icon.icns"));
+    if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+        unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image)) };
+    }
+}
+
 /// The pages the sidebar switches between.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -163,8 +214,8 @@ impl SidebarItem for NavItem {
     }
 }
 
-/// Opens the main window.
-pub fn open(cx: &mut App) {
+/// Opens the main window, on the project in `directory` when one was named.
+pub fn open(cx: &mut App, directory: Option<PathBuf>) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(centered(cx))),
         titlebar: Some(TitlebarOptions {
@@ -178,7 +229,7 @@ pub fn open(cx: &mut App) {
 
     gpui_kit::open_window(options, cx, |window, cx| {
         Theme::sync_system_appearance(Some(window), cx);
-        cx.new(|cx| Workbench::new(window, cx))
+        cx.new(|cx| Workbench::new(window, cx, directory))
     })
     .detach_and_log_err(cx);
 }
@@ -219,8 +270,8 @@ pub struct Workbench {
 }
 
 impl Workbench {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let state = cx.new(RustState::new);
+    fn new(window: &mut Window, cx: &mut Context<Self>, directory: Option<PathBuf>) -> Self {
+        let state = cx.new(|cx| RustState::new(directory, cx));
         Self::around(state, window, cx)
     }
 
@@ -309,12 +360,9 @@ impl Workbench {
         }
     }
 
-    /// Reads the installation again, and the project with it when one is open.
+    /// Reads the installation again; the state reads the open project again once it has.
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.state.update(cx, |state, cx| {
-            state.refresh(cx);
-            state.refresh_project(cx);
-        });
+        self.state.update(cx, |state, cx| state.refresh(cx));
     }
 
     /// Lets the user pick the directory of a Cargo project, and makes it the open one.
@@ -1613,6 +1661,7 @@ pub(crate) mod test_support {
                     ],
                     lock: None,
                     msrv: Some(semver::Version::parse("1.85.0").unwrap()),
+                    resolver: project::Resolver::Three,
                 }),
                 toolchain: ToolchainUse {
                     name: "stable-aarch64-apple-darwin".into(),
@@ -1636,6 +1685,7 @@ pub(crate) mod test_support {
                     said("old", "^3", Some("3.0.0"), "3.0.0", None),
                 ],
                 checked: 4,
+                answered: 4,
                 skipped: 1,
                 failed: Vec::new(),
             })),

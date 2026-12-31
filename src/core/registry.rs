@@ -312,6 +312,14 @@ pub fn check_index(index: &str) -> Result<(), String> {
 /// Saves `token` as the token of `registry` (`None` is crates.io) in the token file. A token kept
 /// in the configuration goes, so that the one saved is the one cargo finds.
 pub fn save_token(cargo_home: &Path, registry: Option<&str>, token: &str) -> io::Result<Files> {
+    // Held until the token file and the configuration are both settled: another change started
+    // meanwhile would otherwise read the old files and write over this one.
+    let _files = config_toml::lock_files();
+    save_token_inner(cargo_home, registry, token)
+}
+
+/// The same without taking [`config_toml::lock_files`], for a caller that already holds it.
+fn save_token_inner(cargo_home: &Path, registry: Option<&str>, token: &str) -> io::Result<Files> {
     // A broken configuration stops before anything is written.
     let config_path = config_toml::cargo_file(cargo_home, "config");
     let config_content = config_toml::read_or_empty(&config_path)?;
@@ -324,7 +332,7 @@ pub fn save_token(cargo_home: &Path, registry: Option<&str>, token: &str) -> io:
     let mut document = parse(&current)?;
     set(&mut document, registry, token)?;
     let credentials = store(&path, &document.to_string())?;
-    let config = config_toml::remove_token(cargo_home, registry)?;
+    let config = config_toml::remove_token_inner(cargo_home, registry)?;
     Ok(Files {
         credentials: Some(credentials),
         config,
@@ -334,12 +342,18 @@ pub fn save_token(cargo_home: &Path, registry: Option<&str>, token: &str) -> io:
 /// Takes the token of `registry` (`None` is crates.io) out of the token file and out of the
 /// configuration. A file that holds none is left as it is.
 pub fn remove_token(cargo_home: &Path, registry: Option<&str>) -> io::Result<Files> {
+    let _files = config_toml::lock_files();
+    remove_token_inner(cargo_home, registry)
+}
+
+/// The same without taking [`config_toml::lock_files`], for a caller that already holds it.
+fn remove_token_inner(cargo_home: &Path, registry: Option<&str>) -> io::Result<Files> {
     // Read and parse the token file before touching the configuration, so a broken one cannot
     // leave the old token in config.toml deleted.
     let path = config_toml::cargo_file(cargo_home, "credentials");
     let current = config_toml::read_or_empty(&path)?;
     let mut document = parse(&current)?;
-    let config = config_toml::remove_token(cargo_home, registry)?;
+    let config = config_toml::remove_token_inner(cargo_home, registry)?;
     let content = match unset(&mut document, registry) {
         Some(content) => content,
         None => {
@@ -364,9 +378,38 @@ pub fn add_registry(
     index: &str,
     token: Option<&str>,
 ) -> io::Result<Files> {
-    let config = config_toml::add_registry(cargo_home, name, index)?;
+    let _files = config_toml::lock_files();
+    add_registry_inner(cargo_home, name, index, token)
+}
+
+/// The same without taking [`config_toml::lock_files`], for a caller that already holds it.
+fn add_registry_inner(
+    cargo_home: &Path,
+    name: &str,
+    index: &str,
+    token: Option<&str>,
+) -> io::Result<Files> {
+    if let Some(token) = token {
+        check_token(token)
+            .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+    }
+    let config_path = config_toml::cargo_file(cargo_home, "config");
+    let before = match fs::read(&config_path) {
+        Ok(content) => Some(content),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let config = config_toml::add_registry_inner(cargo_home, name, index)?;
     let credentials = match token {
-        Some(token) => save_token(cargo_home, Some(name), token)?.credentials,
+        Some(token) => match save_token_inner(cargo_home, Some(name), token) {
+            Ok(files) => files.credentials,
+            Err(error) => {
+                // The registry and its token are one change: when the token cannot be saved, the
+                // definition goes back rather than being left behind by a change that failed.
+                let _ = config_toml::put_back(&config_path, before.as_deref());
+                return Err(error);
+            }
+        },
         None => None,
     };
     Ok(Files {
@@ -377,8 +420,14 @@ pub fn add_registry(
 
 /// Takes the registry `name` out of the configuration, and its token with it.
 pub fn remove_registry(cargo_home: &Path, name: &str) -> io::Result<Files> {
-    let config = config_toml::remove_registry(cargo_home, name)?;
-    let removed = remove_token(cargo_home, Some(name))?;
+    let _files = config_toml::lock_files();
+    remove_registry_inner(cargo_home, name)
+}
+
+/// The same without taking [`config_toml::lock_files`], for a caller that already holds it.
+fn remove_registry_inner(cargo_home: &Path, name: &str) -> io::Result<Files> {
+    let config = config_toml::remove_registry_inner(cargo_home, name)?;
+    let removed = remove_token_inner(cargo_home, Some(name))?;
     Ok(Files {
         credentials: removed.credentials,
         config,
@@ -1047,6 +1096,30 @@ mod tests {
         );
         assert_eq!(written_in(&home, "config.toml"), "[build\n");
 
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_registry_whose_token_cannot_be_saved_is_not_left_in_the_configuration() {
+        let home = temp_cargo_home("add-token-fails");
+        fs::write(home.join("config.toml"), DOCUMENTED).unwrap();
+        // A directory where the token file goes: saving the token cannot work.
+        fs::create_dir_all(home.join("credentials.toml")).unwrap();
+
+        let error = add_registry(
+            &home,
+            "corp",
+            "sparse+https://corp.example/index/",
+            Some("corp-token-0001"),
+        )
+        .unwrap_err();
+
+        assert!(
+            error.kind() != io::ErrorKind::InvalidInput,
+            "the failure is the token file, not the arguments: {error}"
+        );
+        assert_eq!(written_in(&home, "config.toml"), DOCUMENTED);
+        assert!(!written_in(&home, "config.toml").contains("corp"));
         fs::remove_dir_all(home).unwrap();
     }
 

@@ -139,6 +139,9 @@ enum After {
 /// requirement admits, and what writing the new requirement changes in the manifests.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Upgrade {
+    /// The project the plan was made for. A confirmation can be answered after another project
+    /// was opened, so the upgrade runs only while that one is still open.
+    pub root: PathBuf,
     pub items: Vec<UpgradeItem>,
     pub changes: Vec<project::manifest::Change>,
     /// The dependencies whose requirement cannot be written, and why: they stay as they are, and
@@ -537,10 +540,58 @@ impl Job {
     }
 }
 
+/// The lock file of the open project as it was before an upgrade started, to be put back together
+/// with the manifests if a command of that upgrade does not work: the versions cargo resolved to
+/// belong to the requirements that were written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LockBackup {
+    path: PathBuf,
+    /// `None` when there was no lock file before the upgrade.
+    content: Option<Vec<u8>>,
+}
+
+impl LockBackup {
+    /// Reads the lock file at `path`; `None` when it cannot be read, so nothing is put back for it.
+    fn take(path: PathBuf) -> Option<Self> {
+        match std::fs::read(&path) {
+            Ok(content) => Some(Self {
+                path,
+                content: Some(content),
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Self {
+                path,
+                content: None,
+            }),
+            Err(_) => None,
+        }
+    }
+
+    /// Puts the file back as it was, returning whether it had to be changed.
+    fn restore(self) -> bool {
+        match self.content {
+            Some(was) if std::fs::read(&self.path).is_ok_and(|now| now == was) => false,
+            Some(was) => std::fs::write(&self.path, was).is_ok(),
+            None => std::fs::remove_file(&self.path).is_ok(),
+        }
+    }
+}
+
+/// The counters of the background reads of the open project. A result is written only while its
+/// counter is still the newest, so one that comes back after another read started, or after the
+/// project changed, is dropped instead of landing in the state that is shown now.
+#[derive(Debug, Default)]
+struct ProjectReads {
+    info: u64,
+    tree: u64,
+    updates: u64,
+}
+
 pub struct RustState {
     /// `None` until the first snapshot has been read.
     pub snapshot: Option<Snapshot>,
+    /// Whether a refresh of the installation is in flight: `refreshes` of them may be.
     pub refreshing: bool,
+    refreshes: usize,
     pub disk: DiskUsage,
     /// Components and targets by toolchain name, read on demand.
     pub details: HashMap<String, Loadable<ToolchainDetails>>,
@@ -550,6 +601,8 @@ pub struct RustState {
     job: Option<Job>,
     /// The manifests an upgrade wrote, and what they said before: put back if its commands fail.
     written: Vec<project::manifest::Applied>,
+    /// The lock file as it was before that upgrade, put back with the manifests.
+    lock_before: Option<LockBackup>,
     /// What the last `rustup check` said about each toolchain.
     pub updates: Vec<Update>,
     /// What the last check of the registries said; `None` before any was made.
@@ -562,27 +615,36 @@ pub struct RustState {
     pub recent: Recent,
     /// The project to read once the installation has been: it takes the installation's toolchain.
     opening: Option<PathBuf>,
+    reads: ProjectReads,
+    /// The newest check of the crates; one that comes back after a newer one started, or after
+    /// the configuration changed, is dropped.
+    crate_read: u64,
 }
 
 impl EventEmitter<Event> for RustState {}
 
 impl RustState {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(directory: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
             snapshot: None,
             refreshing: false,
+            refreshes: 0,
             disk: DiskUsage::default(),
             details: HashMap::new(),
             query: String::new(),
             job: None,
             written: Vec::new(),
+            lock_before: None,
             updates: Vec::new(),
             crate_updates: None,
             log: Vec::new(),
             project: None,
             recent: Recent::read(std::env::home_dir().as_deref()),
-            // A project is found from where rsup was started, but read once the installation is.
-            opening: project::at_start(),
+            // A project is found from the directory rsup was pointed at, or from where it was
+            // started, but read once the installation is.
+            opening: project::at_start(directory),
+            reads: ProjectReads::default(),
+            crate_read: 0,
         };
         this.refresh(cx);
         this
@@ -594,11 +656,13 @@ impl RustState {
         Self {
             snapshot: None,
             refreshing: false,
+            refreshes: 0,
             disk: DiskUsage::default(),
             details: HashMap::new(),
             query: String::new(),
             job: None,
             written: Vec::new(),
+            lock_before: None,
             updates: Vec::new(),
             crate_updates: None,
             log,
@@ -606,6 +670,8 @@ impl RustState {
             // The list of recent projects is kept nowhere here, so a test writes none.
             recent: Recent::unkept(),
             opening: None,
+            reads: ProjectReads::default(),
+            crate_read: 0,
         }
     }
 
@@ -628,8 +694,8 @@ impl RustState {
     /// A crate that is no longer at the version it was when the registry was asked is left out:
     /// what the registry said then is no longer what it would say.
     pub fn outdated_crates(&self) -> impl Iterator<Item = (&InstalledCrate, &CrateUpdate)> {
-        let updates = match self.crate_updates.as_ref() {
-            Some(Loadable::Loaded(found)) => &found.updates[..],
+        let updates: &[CrateUpdate] = match self.crate_updates.as_ref() {
+            Some(Loadable::Loaded(found)) => &found.updates,
             _ => &[],
         };
         let installed = self
@@ -637,10 +703,7 @@ impl RustState {
             .as_ref()
             .and_then(|snapshot| snapshot.crates.as_deref().ok())
             .unwrap_or(&[]);
-        updates.iter().filter_map(move |update| {
-            let krate = installed.iter().find(|krate| krate.name == update.name)?;
-            (krate.version == update.installed).then_some((krate, update))
-        })
+        core::crate_updates::outdated(installed, updates)
     }
 
     /// The last command that ended: what it was about, and how it went. `None` before any did, and
@@ -666,7 +729,7 @@ impl RustState {
     /// when the registry was asked.
     pub fn crate_update(&self, krate: &InstalledCrate) -> Option<&CrateUpdate> {
         self.outdated_crates()
-            .find(|(installed, _)| installed.name == krate.name)
+            .find(|(installed, _)| installed.same_install(krate))
             .map(|(_, update)| update)
     }
 
@@ -700,18 +763,28 @@ impl RustState {
 
     /// Reads the whole installation again in the background.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refreshes += 1;
         self.refreshing = true;
         self.details.clear();
         cx.notify();
 
         load(cx, Snapshot::load, |this, snapshot: Snapshot, cx| {
-            this.snapshot = Some(snapshot);
-            this.refreshing = false;
-            this.measure_disk_usage(cx);
-            if let Some(root) = this.opening.take() {
-                this.open_project(root, cx);
-            }
+            this.snapshot_loaded(snapshot, cx);
         });
+    }
+
+    /// Takes the installation as just read, and reads the open project again with it: what it is
+    /// built with, and the installation it reads through, may have changed.
+    fn snapshot_loaded(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
+        self.snapshot = Some(snapshot);
+        self.refreshes = self.refreshes.saturating_sub(1);
+        self.refreshing = self.refreshes > 0;
+        self.measure_disk_usage(cx);
+        if let Some(root) = self.opening.take() {
+            self.open_project(root, cx);
+        } else if self.project.is_some() {
+            self.refresh_project(cx);
+        }
     }
 
     /// Makes an installed toolchain the default one.
@@ -819,12 +892,17 @@ impl RustState {
         let config = Self::config_table(snapshot);
         let credentials = Self::credentials_table(snapshot);
         self.crate_updates = Some(Loadable::Loading);
+        self.crate_read += 1;
+        let read = self.crate_read;
         cx.notify();
 
         load(
             cx,
             move || crate_updates::check(&crates, config.as_ref(), credentials.as_ref()),
-            |this, found, cx| {
+            move |this, found, cx| {
+                if this.crate_read != read {
+                    return;
+                }
                 this.crate_updates = Some(match found {
                     Ok(found) => Loadable::Loaded(found),
                     Err(message) => Loadable::Failed(message),
@@ -854,11 +932,26 @@ impl RustState {
         let host = snapshot.host_triple.as_deref();
         let config = Self::config_table(snapshot);
 
+        // A name picks a crate only while it is the only one of that name: where two installs
+        // share one, the crate is picked by its whole identity, as the rows name it.
+        let installed = snapshot.crates.as_deref().unwrap_or(&[]);
         let outdated: Vec<_> = self
             .outdated_crates()
-            .filter(|(krate, _)| only.is_none_or(|only| only.contains(&krate.name)))
+            .filter(|(krate, _)| {
+                only.is_none_or(|only| {
+                    let alone = installed
+                        .iter()
+                        .filter(|other| other.name == krate.name)
+                        .count()
+                        == 1;
+                    krate.picked(only, alone)
+                })
+            })
             .collect();
+        // A crate whose command cannot be put together is reported and left out: the others are
+        // still updated, as they are when one of their commands fails.
         let mut steps = Vec::with_capacity(outdated.len());
+        let mut built: Vec<(&InstalledCrate, &CrateUpdate)> = Vec::with_capacity(outdated.len());
         for (krate, update) in &outdated {
             let command = crate_updates::update(
                 &cargo,
@@ -872,37 +965,25 @@ impl RustState {
                 Ok(invocation) => invocation,
                 Err(reason) => {
                     cx.emit(Event::Notice {
-                        message: tr!(
-                            "state.crates.update.failed",
-                            name = krate.name,
-                            reason = reason
-                        ),
+                        message: crate_updates::update_failed(&krate.name, &reason),
                         error: true,
                     });
-                    return;
+                    continue;
                 }
             };
             steps.push(Step {
-                heading: tr!(
-                    "state.crates.update.heading",
-                    name = krate.name,
-                    version = krate.version,
-                    latest = update.latest
-                ),
+                heading: crate_updates::update_heading(&krate.name, &krate.version, &update.latest),
                 target: Some(krate.name.clone()),
                 invocation,
             });
+            built.push((krate, update));
         }
         // One crate makes a job of one command, which the status bar names as such.
-        let (subject, done) = match outdated.as_slice() {
+        let (subject, done) = match built.as_slice() {
             [] => return,
             [(krate, update)] => (
                 steps[0].heading.clone(),
-                tr!(
-                    "state.crates.update.done",
-                    name = krate.name,
-                    latest = update.latest
-                ),
+                crate_updates::update_done(&krate.name, &update.latest),
             ),
             many => (
                 tr!("state.crates.update.about"),
@@ -988,22 +1069,23 @@ impl RustState {
         open.info = Loadable::Loading;
         open.tree = None;
         let check_again = again && open.updates.take().is_some();
+        let root = open.root.clone();
+        // Anything still being read or checked belongs to what this read replaces.
+        self.reads.info += 1;
+        self.reads.tree += 1;
+        self.reads.updates += 1;
+        let read = self.reads.info;
         cx.notify();
         let Some(snapshot) = self.snapshot.clone() else {
             // It takes the installation's toolchain to read a project: once there is one.
-            self.opening = Some(open.root.clone());
+            self.opening = Some(root);
             return;
         };
-        let root = open.root.clone();
         load(
             cx,
             move || project::describe(&root, &snapshot),
             move |this, info, cx| {
-                let Some(open) = this.project.as_mut() else {
-                    return;
-                };
-                open.info = Loadable::Loaded(info);
-                if check_again {
+                if this.apply_info(read, info) && check_again {
                     this.check_dependency_updates(cx);
                 }
             },
@@ -1027,6 +1109,8 @@ impl RustState {
             open.tree = Some(Loadable::Loading);
             open.tree_with_dev = with_dev;
         }
+        self.reads.tree += 1;
+        let read = self.reads.tree;
         cx.notify();
         load(
             cx,
@@ -1034,13 +1118,8 @@ impl RustState {
                 let cargo = cargo.ok_or_else(|| tr!("state.cargo.missing.tree"))?;
                 project.tree(&cargo, with_dev)
             },
-            |this, tree, _| {
-                if let Some(open) = this.project.as_mut() {
-                    open.tree = Some(match tree {
-                        Ok(tree) => Loadable::Loaded(tree),
-                        Err(message) => Loadable::Failed(message),
-                    });
-                }
+            move |this, tree, _| {
+                this.apply_tree(read, tree);
             },
         );
     }
@@ -1055,6 +1134,8 @@ impl RustState {
         if let Some(open) = self.project.as_mut() {
             open.updates = Some(Loadable::Loading);
         }
+        self.reads.updates += 1;
+        let read = self.reads.updates;
         cx.notify();
         load(
             cx,
@@ -1062,15 +1143,53 @@ impl RustState {
                 let config = project::configuration(&project.root, global.as_ref());
                 updates::check(&project, config.as_ref(), credentials.as_ref())
             },
-            |this, found, _| {
-                if let Some(open) = this.project.as_mut() {
-                    open.updates = Some(match found {
-                        Ok(found) => Loadable::Loaded(found),
-                        Err(message) => Loadable::Failed(message),
-                    });
-                }
+            move |this, found, _| {
+                this.apply_updates(read, found);
             },
         );
+    }
+
+    /// Writes the project as a read brought it back, unless a newer read of it has started since
+    /// or the project is no longer open. Returns whether it was written.
+    fn apply_info(&mut self, read: u64, info: project::Info) -> bool {
+        if self.reads.info != read {
+            return false;
+        }
+        let Some(open) = self.project.as_mut() else {
+            return false;
+        };
+        open.info = Loadable::Loaded(info);
+        true
+    }
+
+    /// The same for the dependency tree.
+    fn apply_tree(&mut self, read: u64, tree: Result<Tree, String>) -> bool {
+        if self.reads.tree != read {
+            return false;
+        }
+        let Some(open) = self.project.as_mut() else {
+            return false;
+        };
+        open.tree = Some(match tree {
+            Ok(tree) => Loadable::Loaded(tree),
+            Err(message) => Loadable::Failed(message),
+        });
+        true
+    }
+
+    /// The same for what a check of the registries found.
+    fn apply_updates(&mut self, read: u64, found: Result<DependencyUpdates, String>) -> bool {
+        if self.reads.updates != read {
+            return false;
+        }
+        let Some(open) = self.project.as_mut() else {
+            return false;
+        };
+        open.updates = Some(match found {
+            Ok(found) => Loadable::Loaded(found),
+            Err(message) => Loadable::Failed(message),
+        });
+        true
     }
 
     /// The open project as it was last read, and the cargo that works in it; `None` while it is
@@ -1106,11 +1225,7 @@ impl RustState {
     /// left out: what the registry said then is no longer what it would say.
     pub fn outdated_dependencies(&self) -> impl Iterator<Item = (&Dependency, &DependencyUpdate)> {
         let (dependencies, found) = self.checked();
-        dependencies.iter().filter_map(move |dependency| {
-            let update = found.iter().find(|update| update.is_about(dependency))?;
-            let locked = dependency.locked.as_deref()?;
-            update.update_for(locked).map(|_| (dependency, update))
-        })
+        updates::outdated(dependencies, found).map(|(dependency, update, _)| (dependency, update))
     }
 
     /// The dependencies that have somewhere to go: a newer version their requirement admits, or a
@@ -1119,14 +1234,7 @@ impl RustState {
         &self,
     ) -> impl Iterator<Item = (&Dependency, &DependencyUpdate)> {
         let (dependencies, found) = self.checked();
-        dependencies.iter().filter_map(move |dependency| {
-            let update = found.iter().find(|update| update.is_about(dependency))?;
-            let admitted = dependency
-                .locked
-                .as_deref()
-                .and_then(|locked| update.update_for(locked));
-            (admitted.is_some() || update.latest.is_some()).then_some((dependency, update))
-        })
+        updates::upgradable(dependencies, found)
     }
 
     /// Tells the window that something it asked for did not work, in a toast.
@@ -1149,9 +1257,21 @@ impl RustState {
     /// `only` names the ones to bring up to date; every one with a newer version when it is
     /// `None`. One that does not update is left as it is, and the ones after it are still tried.
     pub fn update_dependencies(&mut self, only: Option<&[String]>, cx: &mut Context<Self>) {
+        // A name picks a row only while it is the only requirement of that name: where a crate
+        // is asked for in more than one way, the row is picked by its whole identity.
+        let (dependencies, _) = self.checked();
+        let unique = |name: &str| {
+            dependencies
+                .iter()
+                .filter(|dependency| dependency.name == name)
+                .count()
+                == 1
+        };
         let outdated: Vec<(&Dependency, &DependencyUpdate)> = self
             .outdated_dependencies()
-            .filter(|(dependency, _)| only.is_none_or(|only| only.contains(&dependency.name)))
+            .filter(|(dependency, _)| {
+                only.is_none_or(|only| dependency.picked(only, unique(&dependency.name)))
+            })
             .collect();
         if outdated.is_empty() {
             return;
@@ -1171,12 +1291,7 @@ impl RustState {
             let locked = dependency.locked.as_deref().unwrap_or_default();
             let next = update.update_for(locked).unwrap_or_default();
             steps.push(Step {
-                heading: tr!(
-                    "state.deps.update.heading",
-                    name = dependency.name,
-                    locked = locked,
-                    next = next
-                ),
+                heading: updates::update_heading(&dependency.name, locked, next),
                 target: Some(dependency.name.clone()),
                 invocation: updates::update(&cargo, &project, dependency),
             });
@@ -1185,10 +1300,7 @@ impl RustState {
             [] => return,
             [only] => (
                 only.heading.clone(),
-                tr!(
-                    "state.deps.update.done",
-                    name = only.target.clone().unwrap_or_default()
-                ),
+                updates::update_done(only.target.as_deref().unwrap_or_default()),
             ),
             many => (
                 tr!("state.deps.update.about"),
@@ -1217,9 +1329,19 @@ impl RustState {
         let Some((_, project)) = self.ready_project() else {
             return Upgrade::default();
         };
-        let mut upgrade = Upgrade::default();
+        let mut upgrade = Upgrade {
+            root: project.root.clone(),
+            ..Upgrade::default()
+        };
         for dependency in &project.dependencies {
-            if !names.contains(&dependency.name) {
+            // As when updating: a bare name only picks a row that is the only one of its name.
+            let alone = project
+                .dependencies
+                .iter()
+                .filter(|other| other.name == dependency.name)
+                .count()
+                == 1;
+            if !dependency.picked(names, alone) {
                 continue;
             }
             let Some(update) = self.dependency_update(dependency) else {
@@ -1276,6 +1398,15 @@ impl RustState {
         let Some((cargo, project)) = self.ready_project() else {
             return;
         };
+        // The plan names manifests by absolute path. An upgrade confirmed before another project
+        // was opened must not write into that other project, let alone run cargo in it.
+        if upgrade.root != project.root {
+            cx.emit(Event::Notice {
+                message: tr!("state.upgrade.project_changed"),
+                error: true,
+            });
+            return;
+        }
         let Some(cargo) = cargo else {
             cx.emit(Event::Notice {
                 message: tr!("state.cannot.update_dependencies"),
@@ -1301,6 +1432,9 @@ impl RustState {
             )));
         }
         self.written = written;
+        // The lock file before the first command runs: when a command does not work the
+        // manifests go back, and so must the versions cargo resolved to for them.
+        self.lock_before = LockBackup::take(project.workspace_root.join("Cargo.lock"));
         let mut steps = Vec::with_capacity(upgrade.items.len());
         for item in &upgrade.items {
             let heading = match &item.requirement {
@@ -1311,11 +1445,10 @@ impl RustState {
                     to = after,
                     version = item.target
                 ),
-                None => tr!(
-                    "state.deps.update.heading",
-                    name = item.dependency.name,
-                    locked = item.dependency.locked.clone().unwrap_or_default(),
-                    next = item.target
+                None => updates::update_heading(
+                    &item.dependency.name,
+                    item.dependency.locked.as_deref().unwrap_or_default(),
+                    &item.target,
                 ),
             };
             // A requirement that moved takes the package with it: the version the lock file holds
@@ -1353,6 +1486,7 @@ impl RustState {
             cx,
         ) {
             project::manifest::revert(&std::mem::take(&mut self.written));
+            self.lock_before = None;
         }
     }
 
@@ -1414,24 +1548,19 @@ impl RustState {
         );
     }
 
-    /// Writes the configuration file over `content`; `Err` says why that text cannot be saved.
+    /// Writes the configuration file over `content`; `Err` says why that text cannot be saved,
+    /// so that what was typed stays in the editor to be put right.
+    ///
+    /// The file is small and written at once: the page that saves it can only keep the text
+    /// when it knows the write worked.
     pub fn save_config(&mut self, content: String, cx: &mut Context<Self>) -> Result<(), String> {
         config_toml::validate(&content)?;
         let Some(cargo_home) = self.cargo_home() else {
             return Ok(());
         };
-        load(
-            cx,
-            move || config_toml::save(&cargo_home, &content).map_err(|error| error.to_string()),
-            |this, written, cx| {
-                this.config_written(
-                    written,
-                    tr!("state.config.saved"),
-                    tr!("state.config.save_failed"),
-                    cx,
-                )
-            },
-        );
+        let written =
+            config_toml::save(&cargo_home, &content).map_err(|error| error.to_string())?;
+        self.config_written(Ok(written), tr!("state.config.saved"), String::new(), cx);
         Ok(())
     }
 
@@ -1448,6 +1577,10 @@ impl RustState {
                 if let Some(snapshot) = self.snapshot.as_mut() {
                     snapshot.config = Ok(Some(written.config));
                 }
+                // The indexes and credentials a check asked about changed: what it found no
+                // longer says what the new configuration would find, and a check still in flight
+                // is about the old one.
+                self.forget_update_checks();
                 cx.emit(Event::Notice {
                     message: format!("{done}{backup}"),
                     error: false,
@@ -1457,6 +1590,17 @@ impl RustState {
                 message: format!("{failed}：{message}"),
                 error: true,
             }),
+        }
+    }
+
+    /// Drops the results of the update checks, and makes sure a check still in flight does not
+    /// write its answer to the configuration that replaced what it was asked about.
+    fn forget_update_checks(&mut self) {
+        self.crate_read += 1;
+        self.crate_updates = None;
+        self.reads.updates += 1;
+        if let Some(open) = self.project.as_mut() {
+            open.updates = None;
         }
     }
 
@@ -1703,6 +1847,7 @@ impl RustState {
                         snapshot.config = Ok(Some(written.config.clone()));
                     }
                 }
+                self.forget_update_checks();
                 cx.emit(Event::Notice {
                     message: done(&files),
                     error: false,
@@ -1931,17 +2076,28 @@ impl RustState {
             // … or, for a project, part of its lock file.
             After::ReloadProject if worked > 0 || job.cancelled => self.refresh_project(cx),
             // A project whose requirements were rewritten: the lock file follows them once every
-            // command worked, and the manifests go back when one did not.
+            // command worked, and the manifests and the lock file go back when one did not or the
+            // user cancelled: cargo may already have moved part of the lock file by then.
             After::Upgrade => {
-                if job.failed.is_empty() {
+                if job.failed.is_empty() && !job.cancelled {
                     self.written.clear();
+                    self.lock_before = None;
                 } else {
-                    let put_back = project::manifest::revert(&std::mem::take(&mut self.written));
+                    let written = std::mem::take(&mut self.written);
+                    let expected = written.len();
+                    let put_back = project::manifest::revert(&written);
                     if put_back > 0 {
                         self.log.push(LogLine::Heading(tr!(
                             "state.upgrade.reverted",
                             count = put_back
                         )));
+                    }
+                    // Only when every manifest went back does the lock file go back too: put
+                    // back alone, it would no longer agree with a manifest that stayed changed.
+                    let lock_before = self.lock_before.take();
+                    if put_back == expected && lock_before.is_some_and(LockBackup::restore) {
+                        self.log
+                            .push(LogLine::Heading(tr!("state.upgrade.lock_reverted")));
                     }
                 }
                 self.refresh_project(cx);
@@ -2038,11 +2194,14 @@ async fn follow(
     cx: &mut AsyncApp,
     invocation: Invocation,
 ) -> io::Result<(ExitStatus, Written)> {
-    let started = cx
+    let limit = invocation.timeout;
+    let program = invocation.program.clone();
+    let started = Instant::now();
+    let started_command = cx
         .background_executor()
         .spawn(async move { core::process::start(&invocation) })
         .await;
-    let command = match started {
+    let command = match started_command {
         Ok(command) => Arc::new(command),
         Err(error) => return Err(error),
     };
@@ -2063,6 +2222,21 @@ async fn follow(
             .await;
         match polled {
             Ok((None, output)) => {
+                // A command given a limit and still running when it is up is ended with what it
+                // started, so that a server that never answers cannot hold the job forever.
+                if let Some(limit) = limit
+                    && started.elapsed() >= limit
+                {
+                    command.kill();
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        tr!(
+                            "core.process.timeout",
+                            program = program.display(),
+                            timeout = format!("{limit:?}")
+                        ),
+                    ));
+                }
                 _ = this.update(cx, |this, cx| {
                     if let Some(job) = this.job.as_mut() {
                         job.follow_output(output);
@@ -2596,6 +2770,7 @@ mod tests {
             name: name.into(),
             installed: installed.into(),
             latest: latest.into(),
+            source: core::CrateSource::Registry("https://index.crates.io/".into()),
         }
     }
 
@@ -3169,6 +3344,126 @@ mod tests {
 
     #[cfg(unix)]
     #[gpui_kit::test]
+    fn a_row_of_a_dependency_asked_for_twice_is_updated_on_its_own(cx: &mut TestAppContext) {
+        let home = fake_installation();
+        let (state, _) = with_project(cx, &home);
+        let second = state.update(cx, |state, cx| {
+            let open = state.project.as_mut().expect("an open project");
+            let Loadable::Loaded(info) = &mut open.info else {
+                panic!("the project to be loaded");
+            };
+            let project = info.project.as_mut().expect("a project");
+            let mut second = project
+                .dependencies
+                .iter()
+                .find(|dependency| dependency.name == "serde")
+                .expect("serde to be a dependency")
+                .clone();
+            second.requirement = "^1.0.210".into();
+            second.locked = Some("1.0.210".into());
+            project.dependencies.push(second.clone());
+            let Some(Loadable::Loaded(found)) = &mut open.updates else {
+                panic!("the updates to be loaded");
+            };
+            found.found.push(DependencyUpdate {
+                name: "serde".into(),
+                requirement: "^1.0.210".into(),
+                locked: Some("1.0.210".into()),
+                compatible: Some("1.0.229".into()),
+                latest: Some("2.0.1".into()),
+            });
+            cx.notify();
+            second
+        });
+
+        // A bare name does not pick both rows of the one crate: the row is named by its identity.
+        state.update(cx, |state, cx| {
+            state.update_dependencies(Some(&["serde".to_string()]), cx);
+        });
+        assert!(
+            state.read_with(cx, |state, _| state.job().is_none()),
+            "the name alone picks no row"
+        );
+
+        let key = second.id();
+        state.update(cx, |state, cx| {
+            state.update_dependencies(Some(&[key]), cx);
+        });
+
+        // Only the row with the requirement that was picked is updated.
+        assert_eq!(
+            state.read_with(cx, |state, _| plan(state)),
+            (
+                "正在更新 serde 1.0.210 → 1.0.229".into(),
+                Some("serde".into()),
+                Vec::new()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn an_installed_crate_with_a_name_installed_twice_is_updated_on_its_own(
+        cx: &mut TestAppContext,
+    ) {
+        let home = fake_installation();
+        let (state, _) = watched(cx);
+        let second = state.update(cx, |state, _| {
+            let mut snapshot = snapshot_of(&home, &[("ripgrep", "14.1.0")]);
+            let crates = snapshot
+                .crates
+                .as_mut()
+                .expect("installed crates to be read");
+            let mut second = crates[0].clone();
+            second.version = "13.0.0".into();
+            crates.push(second.clone());
+            state.snapshot = Some(snapshot);
+            state.crate_updates = Some(Loadable::Loaded(CrateUpdates {
+                updates: vec![
+                    CrateUpdate {
+                        name: "ripgrep".into(),
+                        installed: "14.1.0".into(),
+                        latest: "16.0.0".into(),
+                        source: core::CrateSource::Registry("https://index.crates.io/".into()),
+                    },
+                    CrateUpdate {
+                        name: "ripgrep".into(),
+                        installed: "13.0.0".into(),
+                        latest: "15.0.0".into(),
+                        source: core::CrateSource::Registry("https://index.crates.io/".into()),
+                    },
+                ],
+                ..Default::default()
+            }));
+            second
+        });
+
+        // A bare name does not pick both installs of the one crate: it is named by its identity.
+        state.update(cx, |state, cx| {
+            state.update_crates(Some(&["ripgrep".to_string()]), cx);
+        });
+        assert!(
+            state.read_with(cx, |state, _| state.job().is_none()),
+            "the name alone picks no crate"
+        );
+
+        let key = second.id();
+        state.update(cx, |state, cx| {
+            state.update_crates(Some(&[key]), cx);
+        });
+
+        assert_eq!(
+            state.read_with(cx, |state, _| plan(state)),
+            (
+                "正在更新 ripgrep 13.0.0 → 15.0.0".into(),
+                Some("ripgrep".into()),
+                Vec::new()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
     fn updating_everything_is_one_cargo_update_in_the_project(cx: &mut TestAppContext) {
         let home = fake_installation();
         let (state, _) = with_project(cx, &home);
@@ -3305,6 +3600,7 @@ mod tests {
             state.job = Some(busy_job());
             state.upgrade(
                 Upgrade {
+                    root: std::env::temp_dir(),
                     items: vec![UpgradeItem {
                         dependency,
                         target: "1.0.229".into(),
@@ -3327,5 +3623,288 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&manifest).unwrap(), content);
         state.read_with(cx, |state, _| assert!(state.written.is_empty()));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn an_upgrade_confirmed_before_another_project_was_opened_writes_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        let home = fake_installation();
+        let (state, events) = with_project(cx, &home);
+        let dir = std::env::temp_dir().join(format!("rsup-upgrade-other-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("Cargo.toml");
+        let content = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde = \"1.0\"\n";
+        std::fs::write(&manifest, content).unwrap();
+
+        state.update(cx, |state, cx| {
+            let plan = Upgrade {
+                root: PathBuf::from("/work/app"),
+                items: vec![UpgradeItem {
+                    dependency: state.ready_project().unwrap().1.dependencies[2].clone(),
+                    target: "1.0.229".into(),
+                    requirement: Some(("1.0".into(), "1.0.229".into())),
+                    pinned: false,
+                }],
+                changes: vec![project::manifest::Change {
+                    manifest: manifest.clone(),
+                    table: vec!["dependencies".into()],
+                    key: "serde".into(),
+                    before: "1.0".into(),
+                    after: "1.0.229".into(),
+                }],
+                refused: Vec::new(),
+            };
+            // Another project has been opened since the confirmation was shown.
+            let open = state.project.as_mut().unwrap();
+            open.root = PathBuf::from("/work/other");
+            if let Loadable::Loaded(info) = &mut open.info {
+                info.project.as_mut().unwrap().root = PathBuf::from("/work/other");
+                info.project.as_mut().unwrap().workspace_root = PathBuf::from("/work/other");
+            }
+            state.upgrade(plan, cx);
+        });
+
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), content);
+        state.read_with(cx, |state, _| {
+            assert!(state.written.is_empty());
+            assert!(state.job.is_none());
+        });
+        let notices = events.read_with(cx, |events, _| events.clone());
+        assert!(
+            notices
+                .iter()
+                .any(|event| matches!(event, Event::Notice { error: true, .. })),
+            "{notices:?}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_read_that_comes_back_after_the_project_moved_on_is_dropped(cx: &mut TestAppContext) {
+        let home = fake_installation();
+        let (state, _) = with_project(cx, &home);
+        let (old_info, old_updates) = state.read_with(cx, |state, _| {
+            let open = state.project.as_ref().expect("an open project");
+            let info = match &open.info {
+                Loadable::Loaded(info) => info.clone(),
+                _ => panic!("the test project is loaded"),
+            };
+            let updates = match &open.updates {
+                Some(Loadable::Loaded(found)) => found.clone(),
+                _ => panic!("the test project has updates"),
+            };
+            (info, updates)
+        });
+        let (info_read, tree_read, updates_read) = state.update(cx, |state, cx| {
+            state.read_project(false, cx);
+            (state.reads.info, state.reads.tree, state.reads.updates)
+        });
+
+        // The project is opened again before the read comes back.
+        let other = std::env::temp_dir().join(format!("rsup-other-{}", std::process::id()));
+        std::fs::create_dir_all(&other).unwrap();
+        state.update(cx, |state, cx| {
+            let mut next = project_state(&home);
+            next.root = other.clone();
+            next.updates = None;
+            state.project = Some(next);
+            state.read_project(false, cx);
+        });
+
+        let accepted = state.update(cx, |state, _| {
+            (
+                state.apply_info(info_read, old_info.clone()),
+                state.apply_tree(tree_read, Ok(Tree::default())),
+                state.apply_updates(updates_read, Ok(old_updates.clone())),
+            )
+        });
+        assert_eq!(accepted, (false, false, false));
+        state.read_with(cx, |state, _| {
+            let open = state.project.as_ref().expect("an open project");
+            assert_eq!(open.root, other);
+            assert_eq!(open.info, Loadable::Loading);
+            assert_eq!(open.tree, None);
+            assert_eq!(open.updates, None);
+        });
+
+        // What the newest read brings back is written as usual.
+        let (info_read, tree_read, updates_read) = state.read_with(cx, |state, _| {
+            (state.reads.info, state.reads.tree, state.reads.updates)
+        });
+        let accepted = state.update(cx, |state, _| {
+            (
+                state.apply_info(info_read, old_info),
+                state.apply_tree(tree_read, Ok(Tree::default())),
+                state.apply_updates(updates_read, Ok(old_updates)),
+            )
+        });
+        assert_eq!(accepted, (true, true, true));
+        state.read_with(cx, |state, _| {
+            let open = state.project.as_ref().expect("an open project");
+            assert_eq!(open.root, other);
+            assert!(matches!(open.info, Loadable::Loaded(_)));
+            assert!(matches!(open.tree, Some(Loadable::Loaded(_))));
+            assert!(matches!(open.updates, Some(Loadable::Loaded(_))));
+        });
+
+        std::fs::remove_dir_all(other).unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_refresh_reads_the_open_project_again_with_the_new_installation(cx: &mut TestAppContext) {
+        let home = fake_installation();
+        let root = std::env::temp_dir().join(format!("rsup-refresh-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (state, _) = with_project(cx, &home);
+        state.update(cx, |state, _| {
+            state.project.as_mut().unwrap().root = root.clone();
+        });
+
+        // Two refreshes are in flight: the flag stays on until both have read the installation,
+        // and the first one already reads the project again with what it read.
+        state.update(cx, |state, cx| {
+            state.refreshes = 2;
+            state.refreshing = true;
+            state.snapshot_loaded(snapshot_of(&home, &[]), cx);
+        });
+        state.read_with(cx, |state, _| {
+            assert!(state.refreshing);
+            let open = state.project.as_ref().unwrap();
+            assert_eq!(open.info, Loadable::Loading);
+            assert_eq!(open.tree, None);
+        });
+
+        state.update(cx, |state, cx| {
+            state.snapshot_loaded(snapshot_of(&home, &[]), cx);
+        });
+        state.read_with(cx, |state, _| {
+            assert!(!state.refreshing);
+            assert_eq!(state.project.as_ref().unwrap().info, Loadable::Loading);
+        });
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_lock_file_that_was_not_there_before_an_upgrade_is_taken_away_again() {
+        let root = std::env::temp_dir().join(format!("rsup-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("Cargo.lock");
+
+        let backup = LockBackup::take(path.clone()).expect("no lock file to back up");
+        std::fs::write(&path, "version = 4\n").unwrap();
+        assert!(backup.restore());
+        assert!(!path.exists());
+
+        // A file that is still what it was is not written again.
+        std::fs::write(&path, "version = 4\n").unwrap();
+        let backup = LockBackup::take(path.clone()).unwrap();
+        assert!(!backup.restore());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn an_unfinished_upgrade_puts_the_lock_file_back_with_the_manifests(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("rsup-rollback-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let manifest = root.join("Cargo.toml");
+        let lock = root.join("Cargo.lock");
+        let before_manifest =
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1.0\"\n";
+        let after_manifest = before_manifest.replace("\"1.0\"", "\"1.0.229\"");
+        let before_lock = "version = 4\n";
+        std::fs::write(&manifest, &after_manifest).unwrap();
+        std::fs::write(&lock, before_lock).unwrap();
+
+        let (state, _) = watched(cx);
+        state.update(cx, |state, cx| {
+            state.lock_before = LockBackup::take(lock.clone());
+            state.written = vec![project::manifest::Applied {
+                manifest: manifest.clone(),
+                before: before_manifest.to_string(),
+                after: after_manifest.clone(),
+            }];
+            // What a cargo command that ran before the failure or the cancellation left behind.
+            std::fs::write(&lock, "version = 4\n# cargo moved this\n").unwrap();
+            let job = Job {
+                subject: String::new(),
+                done: String::new(),
+                output: Vec::new(),
+                step: Step {
+                    heading: String::new(),
+                    target: None,
+                    invocation: Invocation::new("true", &[]),
+                },
+                steps: VecDeque::new(),
+                finished: 0,
+                failed: Vec::new(),
+                progress: Progress::default(),
+                parsed: 0,
+                command: None,
+                success_codes: SUCCESS,
+                cancelled: true,
+                after: After::Upgrade,
+                started: Instant::now(),
+                step_started: Instant::now(),
+            };
+            state.finish(job, cx);
+        });
+
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before_manifest);
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), before_lock);
+        state.read_with(cx, |state, _| {
+            assert!(state.lock_before.is_none());
+            assert!(!state.written.iter().any(|one| one.manifest == manifest));
+            assert!(state.log.iter().any(|line| {
+                matches!(line, LogLine::Heading(heading) if heading == &tr!("state.upgrade.lock_reverted"))
+            }));
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_configuration_that_could_not_be_written_is_not_taken_as_saved(cx: &mut TestAppContext) {
+        let home = fake_installation();
+        // A directory where the file belongs: the write fails whatever the user may do.
+        let path = home.join("cargo").join("config.toml");
+        std::fs::create_dir_all(&path).unwrap();
+        let state = cx.new(|_| {
+            let mut state = RustState::with_log(Vec::new());
+            state.snapshot = Some(snapshot_of(&home, &[]));
+            state
+        });
+
+        let saved = state.update(cx, |state, cx| {
+            state.save_config("[net]\nretry = 2\n".into(), cx)
+        });
+        assert!(saved.is_err());
+        // The configuration the page shows is still what it was before the attempt.
+        state.read_with(cx, |state, _| {
+            assert!(matches!(&state.snapshot.as_ref().unwrap().config, Ok(None)));
+        });
+
+        // Once the file can be written, the same text saves and is read back at once.
+        std::fs::remove_dir_all(&path).unwrap();
+        let saved = state.update(cx, |state, cx| {
+            state.save_config("[net]\nretry = 2\n".into(), cx)
+        });
+        assert_eq!(saved, Ok(()));
+        state.read_with(cx, |state, _| {
+            let config = state
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .config
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap();
+            assert!(config.content.contains("retry = 2"));
+        });
+        std::fs::remove_dir_all(home).unwrap();
     }
 }

@@ -4,12 +4,26 @@ use std::{
     fs, io,
     io::Write,
     path::{Path, PathBuf},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use crate::tr;
 use toml::Value;
 use toml_edit::{DocumentMut, Item, Table, TableLike};
 use url::Url;
+
+/// Serializes every read-change-write of the files rsup keeps in the Cargo home (`config.toml`,
+/// `credentials.toml`). Two changes started close together would otherwise each read the old
+/// text and the second would write over what the first had just saved.
+static FILES: Mutex<()> = Mutex::new(());
+
+/// Held while a change is read, made and written back.
+pub(super) fn lock_files() -> MutexGuard<'static, ()> {
+    FILES.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// A registry mirror rsup recognises by its host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,6 +241,28 @@ pub fn registry_at<'a>(table: &'a toml::Table, url: &str) -> Option<(&'a str, &'
         })
 }
 
+/// The `[source.<name>]` that keeps `url` in its `registry`, with the index it wrote down. `None`
+/// when no source does: a `[source]` names an index for replacement, not as a registry
+/// `cargo install --registry` knows, but its address is still one a crate can be updated from.
+pub fn source_registry_at<'a>(table: &'a toml::Table, url: &str) -> Option<(&'a str, &'a str)> {
+    let url = url.trim_end_matches('/');
+    let found = |written: &str| {
+        let written = written
+            .strip_prefix("sparse+")
+            .or_else(|| written.strip_prefix("registry+"))
+            .unwrap_or(written);
+        written.trim_end_matches('/') == url
+    };
+    table
+        .get("source")
+        .and_then(Value::as_table)?
+        .iter()
+        .find_map(|(name, source)| {
+            let index = source.get("registry").and_then(Value::as_str)?;
+            found(index).then_some((name.as_str(), index))
+        })
+}
+
 /// The name the configuration keeps the index at `url` under, which is what a token is saved for:
 /// `[registries.<name>] index` first, else the `[source.<name>] registry` a `replace-with` points
 /// at. `None` when it keeps the index under neither, so nothing says which token it takes.
@@ -278,6 +314,7 @@ pub fn initial_content() -> String {
 ///
 /// Fails when the file already exists rather than overwriting it.
 pub fn create_initial(cargo_home: &Path) -> io::Result<CargoConfig> {
+    let _files = lock_files();
     let path = config_path(cargo_home);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -332,9 +369,12 @@ pub struct Written {
     pub backup: Option<PathBuf>,
 }
 
-/// Defines the registry `name` in `[registries]` with its index at `index`, as
-/// `cargo install --registry <name>` needs it.
-pub fn add_registry(cargo_home: &Path, name: &str, index: &str) -> io::Result<Written> {
+/// The same without taking [`FILES`], for a caller that already holds it.
+pub(super) fn add_registry_inner(
+    cargo_home: &Path,
+    name: &str,
+    index: &str,
+) -> io::Result<Written> {
     let path = writable_path(cargo_home);
     let current = read_or_empty(&path)?;
     let content = with_registry(&current, name, index)
@@ -342,8 +382,8 @@ pub fn add_registry(cargo_home: &Path, name: &str, index: &str) -> io::Result<Wr
     store(&path, path != config_path(cargo_home), content)
 }
 
-/// Takes the registry `name` and everything `[registries.<name>]` says out of the configuration.
-pub fn remove_registry(cargo_home: &Path, name: &str) -> io::Result<Option<Written>> {
+/// The same without taking [`FILES`], for a caller that already holds it.
+pub(super) fn remove_registry_inner(cargo_home: &Path, name: &str) -> io::Result<Option<Written>> {
     let path = writable_path(cargo_home);
     let current = read_or_empty(&path)?;
     let content = without_registry(&current, name)
@@ -354,9 +394,11 @@ pub fn remove_registry(cargo_home: &Path, name: &str) -> io::Result<Option<Writt
     store(&path, path != config_path(cargo_home), content).map(Some)
 }
 
-/// Takes the token of `registry` (`None` is crates.io) out of the configuration, where cargo kept
-/// tokens before they moved to `credentials.toml`. `Ok(None)` when it holds none.
-pub fn remove_token(cargo_home: &Path, registry: Option<&str>) -> io::Result<Option<Written>> {
+/// The same without taking [`FILES`], for a caller that already holds it.
+pub(super) fn remove_token_inner(
+    cargo_home: &Path,
+    registry: Option<&str>,
+) -> io::Result<Option<Written>> {
     let path = writable_path(cargo_home);
     let current = read_or_empty(&path)?;
     let content = without_token(&current, registry)
@@ -369,6 +411,7 @@ pub fn remove_token(cargo_home: &Path, registry: Option<&str>) -> io::Result<Opt
 
 /// Switches which index stands in for crates.io and returns the file as it is now.
 pub fn switch_registry(cargo_home: &Path, choice: Choice) -> io::Result<Written> {
+    let _files = lock_files();
     let path = writable_path(cargo_home);
     let current = read_or_empty(&path)?;
     let content = replace_registry(&current, choice)
@@ -378,6 +421,7 @@ pub fn switch_registry(cargo_home: &Path, choice: Choice) -> io::Result<Written>
 
 /// Replaces the configuration file with `content`, which has to be valid TOML.
 pub fn save(cargo_home: &Path, content: &str) -> io::Result<Written> {
+    let _files = lock_files();
     let path = writable_path(cargo_home);
     store(&path, path != config_path(cargo_home), content.to_string())
 }
@@ -422,11 +466,13 @@ pub fn replace_registry(content: &str, choice: Choice) -> Result<String, String>
         }
         Choice::Mirror(mirror) => {
             let (name, index) = mirror.source();
-            set_string(
-                table(sources, name, &format!("source.{name}"))?,
-                "registry",
-                index,
-            );
+            let source = table(sources, name, &format!("source.{name}"))?;
+            // A source names one kind of index: a git (or local) index already written into the
+            // table would sit beside the sparse one and cargo would refuse the configuration.
+            for key in ["git", "branch", "tag", "rev", "local-registry", "directory"] {
+                source.remove(key);
+            }
+            set_string(source, "registry", index);
             set_string(
                 table(sources, "crates-io", "source.crates-io")?,
                 "replace-with",
@@ -562,8 +608,31 @@ fn write_over(path: &Path, content: &str) -> io::Result<Option<PathBuf>> {
     } else {
         None
     };
-    write_new(path, content, None)?;
+    // The permissions of the file it replaces are kept: a configuration only its owner could read
+    // stays that way.
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::metadata(path)
+            .ok()
+            .map(|meta| meta.permissions().mode() & 0o777)
+    };
+    #[cfg(not(unix))]
+    let mode = None;
+    write_new(path, content, mode)?;
     Ok(backup)
+}
+
+/// Puts back what `path` held before: `before` is its content, or `None` when there was no file.
+pub(super) fn put_back(path: &Path, before: Option<&[u8]>) -> io::Result<()> {
+    match before {
+        Some(content) => write_new(path, &String::from_utf8_lossy(content), None),
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        },
+    }
 }
 
 /// Writes `content` to a file beside `path` and moves it into place, so an interrupted write cannot
@@ -572,18 +641,7 @@ pub(super) fn write_new(path: &Path, content: &str, mode: Option<u32>) -> io::Re
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let temporary = path.with_extension(format!("rsup-{}", std::process::id()));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    if let Some(mode) = mode {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // Writable until its text is in, whatever the file is to become.
-        options.mode(mode | 0o600);
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
-    let mut file = options.open(&temporary)?;
+    let (temporary, mut file) = create_temporary(path, mode)?;
     let written = file
         .write_all(content.as_bytes())
         .and_then(|()| file.sync_all())
@@ -598,6 +656,40 @@ pub(super) fn write_new(path: &Path, content: &str, mode: Option<u32>) -> io::Re
         return Err(error);
     }
     Ok(())
+}
+
+/// A new file beside `path` that no one else has: the name carries the process, a counter and a
+/// retry, so a file left behind by a crash under a reused process id does not block the next one.
+fn create_temporary(path: &Path, mode: Option<u32>) -> io::Result<(PathBuf, fs::File)> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    let mut attempt = 0;
+    loop {
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temporary = path.with_extension(format!(
+            "rsup-{}-{}-{}",
+            std::process::id(),
+            serial,
+            attempt
+        ));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            // Writable until its text is in, whatever the file is to become.
+            options.mode(mode | 0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        match options.open(&temporary) {
+            Ok(file) => return Ok((temporary, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempt < 100 => {
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Gives the file the permissions it is to keep, when they are narrower than it was made with.
@@ -1017,6 +1109,27 @@ linker = "ld"
     }
 
     #[test]
+    fn switching_a_git_mirror_to_the_sparse_one_leaves_only_the_sparse_index() {
+        let git = "[source.crates-io]\nreplace-with = 'tuna'\n\n[source.tuna]\ngit = \"https://mirrors.tuna.tsinghua.edu.cn/git/crates.io-index.git\"\nbranch = \"master\"\n";
+        let other = replace_registry(git, Choice::Mirror(Mirror::Rsproxy)).unwrap();
+        let switched = replace_registry(&other, Choice::Mirror(Mirror::Tuna)).unwrap();
+
+        let table: toml::Table = switched.parse().unwrap();
+        let tuna = table["source"]["tuna"].as_table().unwrap();
+        assert_eq!(
+            tuna.get("registry").and_then(Value::as_str),
+            Some("sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/")
+        );
+        for gone in ["git", "branch"] {
+            assert!(
+                !tuna.contains_key(gone),
+                "{gone} is still in the source table beside registry, which cargo refuses"
+            );
+        }
+        assert_eq!(registry_of(&switched), RegistrySource::Mirror(Mirror::Tuna));
+    }
+
+    #[test]
     fn choosing_the_official_source_removes_only_the_replacement() {
         let switched = replace_registry(DOCUMENTED, Choice::Official).unwrap();
 
@@ -1190,5 +1303,66 @@ linker = "ld"
             Some(Choice::Mirror(Mirror::Ustc))
         );
         assert_eq!(Choice::of(&RegistrySource::Invalid("…".into())), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_configuration_only_its_owner_could_read_stays_that_way_when_saved() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home = temp_cargo_home("keep-mode");
+        let path = config_path(&home);
+        fs::write(&path, "[build]\njobs = 4\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        save(&home, "[build]\njobs = 8\n").unwrap();
+
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn changes_made_at_the_same_time_do_not_trample_each_other() {
+        let home = temp_cargo_home("concurrent-writes");
+        let path = config_path(&home);
+        fs::write(&path, "[build]\njobs = 4\n").unwrap();
+
+        let threads: Vec<_> = (0..8)
+            .map(|worker| {
+                let home = home.clone();
+                std::thread::spawn(move || {
+                    for round in 0..10 {
+                        if worker % 2 == 0 {
+                            save(
+                                &home,
+                                &format!("[build]\njobs = {}\n", worker * 100 + round),
+                            )
+                            .unwrap();
+                        } else {
+                            switch_registry(&home, Choice::Mirror(Mirror::Rsproxy)).unwrap();
+                        }
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+
+        // Every change was read, made and written whole, and left no temporary file behind.
+        fs::read_to_string(&path)
+            .unwrap()
+            .parse::<toml::Table>()
+            .unwrap();
+        let left: Vec<String> = fs::read_dir(&home)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("rsup-"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        fs::remove_dir_all(home).unwrap();
     }
 }

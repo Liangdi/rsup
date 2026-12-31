@@ -1,6 +1,6 @@
 //! The crates installed with `cargo install`, and which of them have a newer version.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use gpui_kit::{
     AnyElement, App, Context, Entity, FontWeight, IntoElement, Pixels, Render, SharedString,
@@ -104,14 +104,17 @@ impl CratesPage {
             .snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.crates.as_ref().ok());
+        // A crate name that is installed only once is picked by its name; one installed more
+        // than once, at another version or from another source, by its whole identity.
+        let counts = name_counts(crates.into_iter().flatten());
         // A picked crate that has nothing left to be updated to, or is gone, is no longer picked.
         // While the registries are asked again, what they said last still stands.
         if crates.is_some() && matches!(state.crate_updates, Some(Loadable::Loaded(_))) {
-            let outdated: BTreeSet<&str> = state
+            let outdated: BTreeSet<String> = state
                 .outdated_crates()
-                .map(|(krate, _)| krate.name.as_str())
+                .map(|(krate, _)| key_of(krate, &counts))
                 .collect();
-            self.picked.retain(|name| outdated.contains(name.as_str()));
+            self.picked.retain(|key| outdated.contains(key));
         }
         let source_width = self.table.read(cx).delegate().source_width;
         let delegate = CratesDelegate {
@@ -130,6 +133,7 @@ impl CratesPage {
                             .map(|update| update.latest.clone());
                         // Only the crates with a newer version, once that is asked for.
                         (!self.only_outdated || latest.is_some()).then(|| Row {
+                            key: key_of(krate, &counts),
                             latest,
                             krate: krate.clone(),
                         })
@@ -186,10 +190,10 @@ impl CratesPage {
         cx.notify();
     }
 
-    /// Picks `name` to be brought up to date together with the other picked crates, or unpicks it.
-    fn toggle_pick(&mut self, name: &str, cx: &mut Context<Self>) {
-        if !self.picked.insert(name.to_string()) {
-            self.picked.remove(name);
+    /// Picks `key` to be brought up to date together with the other picked crates, or unpicks it.
+    fn toggle_pick(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.picked.insert(key.to_string()) {
+            self.picked.remove(key);
         }
         self.sync_rows(cx);
     }
@@ -212,9 +216,9 @@ impl CratesPage {
         self.sync_rows(cx);
     }
 
-    /// Brings the crate called `name` up to date, as the last check said it could be.
-    fn update(&mut self, name: &str, cx: &mut Context<Self>) {
-        let only = [name.to_string()];
+    /// Brings the crate called `key` up to date, as the last check said it could be.
+    fn update(&mut self, key: &str, cx: &mut Context<Self>) {
+        let only = [key.to_string()];
         self.state
             .update(cx, |state, cx| state.update_crates(Some(&only), cx));
     }
@@ -412,7 +416,7 @@ fn check_notes(found: &CrateUpdates, outdated: usize, cx: &App) -> Vec<AnyElemen
     let mut lines = Vec::new();
     // The crates that were asked about and answered: the ones that could not be asked are said
     // below, and are not among the ones that are up to date.
-    let answered = found.checked.saturating_sub(found.failed.len());
+    let answered = found.answered;
     if answered > 0 {
         let text = if outdated == 0 {
             tr!("crates.checked.all_current", count = answered)
@@ -457,9 +461,30 @@ fn check_notes(found: &CrateUpdates, outdated: usize, cx: &App) -> Vec<AnyElemen
 
 /// A crate as a row of the table shows it.
 struct Row {
+    /// What picks this crate: its name, or its whole identity when the name is installed more
+    /// than once.
+    key: String,
     krate: InstalledCrate,
     /// The version the last check found for it, while it still has the version it had then.
     latest: Option<String>,
+}
+
+/// How many entries of the install record carry each crate name.
+fn name_counts<'a>(crates: impl Iterator<Item = &'a InstalledCrate>) -> BTreeMap<&'a str, usize> {
+    let mut counts = BTreeMap::new();
+    for krate in crates {
+        *counts.entry(krate.name.as_str()).or_insert(0usize) += 1;
+    }
+    counts
+}
+
+/// What picks `krate`: its name while no other entry carries that name, else its identity.
+fn key_of(krate: &InstalledCrate, counts: &BTreeMap<&str, usize>) -> String {
+    if counts.get(krate.name.as_str()).copied().unwrap_or(0) > 1 {
+        krate.id()
+    } else {
+        krate.name.clone()
+    }
 }
 
 /// What the table shows: the crates matching the search, and how many are installed in all.
@@ -509,7 +534,7 @@ impl CratesDelegate {
         self.rows
             .iter()
             .filter(|row| row.latest.is_some())
-            .map(|row| row.krate.name.as_str())
+            .map(|row| row.key.as_str())
     }
 }
 
@@ -552,7 +577,7 @@ impl TableDelegate for CratesDelegate {
         let shown = self.outdated().count();
         let picked = self
             .outdated()
-            .filter(|name| self.picked.contains(*name))
+            .filter(|key| self.picked.contains(*key))
             .count();
         let page = self.page.clone();
         Checkbox::new("pick-shown")
@@ -577,12 +602,7 @@ impl TableDelegate for CratesDelegate {
         let krate = &row.krate;
         let theme = cx.theme();
         match col_ix {
-            0 => pick_cell(
-                row,
-                self.picked.contains(&krate.name),
-                self.busy,
-                &self.page,
-            ),
+            0 => pick_cell(row, self.picked.contains(&row.key), self.busy, &self.page),
             1 => div()
                 .font_weight(FontWeight::MEDIUM)
                 .child(krate.name.clone())
@@ -597,6 +617,7 @@ impl TableDelegate for CratesDelegate {
                 let updater = page.clone();
                 let krate = krate.clone();
                 let name = krate.name.clone();
+                let key = row.key.clone();
                 let latest = row.latest.clone();
                 let updating = self.updating.as_deref() == Some(name.as_str());
                 h_flex()
@@ -617,7 +638,7 @@ impl TableDelegate for CratesDelegate {
                                     .tooltip(tr!("toolchains.update_to", version = latest))
                                     .disabled(busy)
                                     .on_click(move |_, _, cx| {
-                                        updater.update(cx, |this, cx| this.update(&name, cx))
+                                        updater.update(cx, |this, cx| this.update(&key, cx))
                                     }),
                             )
                         }
@@ -645,7 +666,7 @@ impl TableDelegate for CratesDelegate {
         let krate = &row.krate;
         Some(
             match col_ix {
-                0 => match (row.latest.is_some(), self.picked.contains(&krate.name)) {
+                0 => match (row.latest.is_some(), self.picked.contains(&row.key)) {
                     (true, true) => tr!("project.picked.cell"),
                     _ => String::new(),
                 },
@@ -737,11 +758,12 @@ fn pick_cell(row: &Row, picked: bool, busy: bool, page: &Entity<CratesPage>) -> 
     }
     let page = page.clone();
     let name = row.krate.name.clone();
-    Checkbox::new(format!("pick/{}", name))
+    let key = row.key.clone();
+    Checkbox::new(format!("pick/{}", key))
         .checked(picked)
         .disabled(busy)
         .accessibility_label(tr!("project.pick.label", name = name))
-        .on_click(move |_, _, cx| page.update(cx, |this, cx| this.toggle_pick(&name, cx)))
+        .on_click(move |_, _, cx| page.update(cx, |this, cx| this.toggle_pick(&key, cx)))
         .into_any_element()
 }
 
@@ -835,11 +857,17 @@ mod tests {
                             name: "ripgrep".into(),
                             installed: "14.1.0".into(),
                             latest: "16.0.0".into(),
+                            source: crate::core::CrateSource::Registry(
+                                "https://index.crates.io/".into(),
+                            ),
                         },
                         CrateUpdate {
                             name: "just".into(),
                             installed: "1.5.11".into(),
                             latest: "1.59.0".into(),
+                            source: crate::core::CrateSource::Registry(
+                                "https://index.crates.io/".into(),
+                            ),
                         },
                     ],
                     ..Default::default()
@@ -1102,6 +1130,9 @@ mod tests {
                         name: "zeta".into(),
                         installed: "1.0.0".into(),
                         latest: "2.0.0".into(),
+                        source: crate::core::CrateSource::Registry(
+                            "https://index.crates.io/".into(),
+                        ),
                     }],
                     ..Default::default()
                 }));

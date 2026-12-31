@@ -32,6 +32,37 @@ pub struct CrateUpdate {
     pub installed: String,
     /// The version an update installs.
     pub latest: String,
+    /// Where the crate came from: two installs of one name can sit at the same version from
+    /// different sources, and only the one that was asked is offered the update.
+    pub source: CrateSource,
+}
+
+impl CrateUpdate {
+    /// Whether this is what the registry said of `krate`, by what was asked of it: the name, the
+    /// installed version, and the source.
+    pub fn is_about(&self, krate: &InstalledCrate) -> bool {
+        self.name == krate.name && self.installed == krate.version && self.source == krate.source
+    }
+}
+
+/// What is said before `latest` is installed over the crate called `name` at `version`.
+pub fn update_heading(name: &str, version: &str, latest: &str) -> String {
+    tr!(
+        "state.crates.update.heading",
+        name = name,
+        version = version,
+        latest = latest
+    )
+}
+
+/// What is said once the crate called `name` has been brought to `latest`.
+pub fn update_done(name: &str, latest: &str) -> String {
+    tr!("state.crates.update.done", name = name, latest = latest)
+}
+
+/// What is said when the crate called `name` could not be updated, and why.
+pub fn update_failed(name: &str, reason: &str) -> String {
+    tr!("state.crates.update.failed", name = name, reason = reason)
 }
 
 /// What asking the registries found.
@@ -41,6 +72,9 @@ pub struct CrateUpdates {
     pub updates: Vec<CrateUpdate>,
     /// How many crates were asked about.
     pub checked: usize,
+    /// How many of those answered: they were asked and their releases could be read. A crate that
+    /// could not be asked at all is not among them, and neither is one whose answer failed.
+    pub answered: usize,
     /// How many crates were passed over because they did not come from a registry.
     pub skipped: usize,
     /// The crates that could not be asked about, each with the reason.
@@ -50,11 +84,22 @@ pub struct CrateUpdates {
 /// Where a crate comes from, as far as asking about it and updating it goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Origin {
-    /// The registry keeps the crate at `index`, an address of its sparse index, and
-    /// `cargo install --registry` has to name it `name` when it is not crates.io.
-    Registry { index: Url, name: Option<String> },
+    /// The registry keeps the crate at `index`, an address of its sparse index.
+    Registry { index: Url, from: RegistryFrom },
     /// Not from a registry, so there is nothing to ask.
     Elsewhere,
+}
+
+/// How `cargo install` is pointed back at the registry a crate came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegistryFrom {
+    /// crates.io itself: the default, with no flag at all.
+    CratesIo,
+    /// A `[registries.<name>]` entry, which `--registry <name>` names.
+    Named(String),
+    /// An index only a `[source.<name>]` names, or none at all: `--registry` would not know the
+    /// name, so the address itself is given to `--index`.
+    Address(String),
 }
 
 /// One request to make: the file of a registry's sparse index that lists a crate's versions, and
@@ -77,10 +122,19 @@ pub fn ask(
     credentials: Option<&toml::Table>,
 ) -> Result<Option<Ask>, String> {
     match origin(krate, config)? {
-        Origin::Registry { index, name } => Ok(Some(Ask {
-            index,
-            token: token_for(name.as_deref(), credentials, config),
-        })),
+        Origin::Registry { index, from } => {
+            let token = match &from {
+                RegistryFrom::CratesIo => token_for(None, credentials, config),
+                RegistryFrom::Named(name) => token_for(Some(name), credentials, config),
+                RegistryFrom::Address(source) => {
+                    let address = source.strip_prefix("sparse+").unwrap_or(source);
+                    config
+                        .and_then(|config| config_toml::name_at(config, address))
+                        .and_then(|name| registry::credential(Some(name), credentials, config))
+                }
+            };
+            Ok(Some(Ask { index, token }))
+        }
         Origin::Elsewhere => Ok(None),
     }
 }
@@ -93,31 +147,46 @@ pub fn origin(krate: &InstalledCrate, config: Option<&toml::Table>) -> Result<Or
     let CrateSource::Registry(source) = &krate.source else {
         return Ok(Origin::Elsewhere);
     };
-    let (index, name) = if krate.source.is_crates_io() {
+    let (index, from) = if krate.source.is_crates_io() {
         let index = config
             .and_then(config_toml::crates_io_index)
             .unwrap_or_else(|| CRATES_IO_INDEX.to_string());
-        (index, None)
+        (index, RegistryFrom::CratesIo)
     } else {
-        // Another registry is updated in place only under its name, and the configuration is
-        // what says whether its index can be asked. Installing from anywhere else would leave
-        // the old entry beside the new one in the install record.
-        let Some((name, index)) =
-            config.and_then(|config| config_toml::registry_at(config, source))
-        else {
-            return Err(tr!("core.crates.registry.undefined"));
-        };
-        let Some(address) = index.strip_prefix("sparse+") else {
-            return Err(tr!("core.crates.registry.not_sparse"));
-        };
-        (address.to_string(), Some(name.to_string()))
+        // A registry the configuration defines under `[registries]` is updated in place under
+        // its name. One only a `[source]` names is addressed by its index instead: `--registry`
+        // takes only the names `[registries]` defines, while `--index` takes the address itself.
+        match config.and_then(|config| config_toml::registry_at(config, source)) {
+            Some((name, index)) => {
+                let Some(address) = index.strip_prefix("sparse+") else {
+                    return Err(tr!("core.crates.registry.not_sparse"));
+                };
+                (address.to_string(), RegistryFrom::Named(name.to_string()))
+            }
+            None => {
+                // A `[source.<name>]` may name the same index, though not as a registry
+                // `--registry` knows it: the address it writes goes to `--index` instead.
+                let Some((_, index)) =
+                    config.and_then(|config| config_toml::source_registry_at(config, source))
+                else {
+                    return Err(tr!("core.crates.registry.undefined"));
+                };
+                let Some(address) = index.strip_prefix("sparse+") else {
+                    return Err(tr!("core.crates.registry.not_sparse"));
+                };
+                (
+                    address.to_string(),
+                    RegistryFrom::Address(index.to_string()),
+                )
+            }
+        }
     };
     let Some(path) = index_path(&krate.name) else {
         return Err(tr!("core.crates.lookup", name = krate.name));
     };
     Ok(Origin::Registry {
         index: crate_url(&index, &path)?,
-        name,
+        from,
     })
 }
 
@@ -147,6 +216,15 @@ pub fn check(
         config,
     )?;
     for ((krate, _), answer) in asked.iter().zip(answers) {
+        found.record(krate, answer);
+    }
+    Ok(found)
+}
+
+impl CrateUpdates {
+    /// Counts what one registry said about `krate`: an answer read is counted as answered, a
+    /// failure is reported with the others.
+    fn record(&mut self, krate: &InstalledCrate, answer: Result<Vec<Release>, String>) {
         let answer = answer.and_then(|releases| {
             let installed = krate
                 .version
@@ -155,16 +233,32 @@ pub fn check(
             Ok(latest(&releases, &installed).map(ToString::to_string))
         });
         match answer {
-            Ok(Some(latest)) => found.updates.push(CrateUpdate {
-                name: krate.name.clone(),
-                installed: krate.version.clone(),
-                latest,
-            }),
-            Ok(None) => {}
-            Err(reason) => found.failed.push((krate.name.clone(), reason)),
+            Ok(Some(latest)) => {
+                self.answered += 1;
+                self.updates.push(CrateUpdate {
+                    name: krate.name.clone(),
+                    installed: krate.version.clone(),
+                    latest,
+                    source: krate.source.clone(),
+                });
+            }
+            Ok(None) => self.answered += 1,
+            Err(reason) => self.failed.push((krate.name.clone(), reason)),
         }
     }
-    Ok(found)
+}
+
+/// The crates that are still installed at the version the registry was asked about, with what the
+/// registry said of them, in the order of `updates`: an update is only good while the crate has
+/// not moved since.
+pub fn outdated<'a>(
+    crates: &'a [InstalledCrate],
+    updates: &'a [CrateUpdate],
+) -> impl Iterator<Item = (&'a InstalledCrate, &'a CrateUpdate)> {
+    updates.iter().filter_map(move |update| {
+        let krate = crates.iter().find(|krate| update.is_about(krate))?;
+        Some((krate, update))
+    })
 }
 
 /// Asks every index for all it lists, at most [`AT_ONCE`] at a time, and answers in the order
@@ -212,7 +306,7 @@ pub fn update(
     config: Option<&toml::Table>,
     host: Option<&str>,
 ) -> Result<Invocation, String> {
-    let Origin::Registry { name, .. } = origin(krate, config)? else {
+    let Origin::Registry { from, .. } = origin(krate, config)? else {
         return Err(tr!("core.crates.not_from_registry", name = krate.name));
     };
     let options = &krate.options;
@@ -222,8 +316,10 @@ pub fn update(
         "--version".to_string(),
         version.to_string(),
     ];
-    if let Some(name) = name {
-        args.extend(["--registry".to_string(), name]);
+    match &from {
+        RegistryFrom::CratesIo => {}
+        RegistryFrom::Named(name) => args.extend(["--registry".to_string(), name.clone()]),
+        RegistryFrom::Address(source) => args.extend(["--index".to_string(), source.clone()]),
     }
     if options.all_features {
         args.push("--all-features".to_string());
@@ -256,6 +352,7 @@ pub fn update(
         args,
         directory: Some(cargo_home.to_path_buf()),
         env: Vec::new(),
+        timeout: None,
     }
     .reporting_progress())
 }
@@ -555,6 +652,23 @@ mod tests {
     }
 
     #[test]
+    fn a_crate_is_counted_as_answered_only_once_its_releases_were_read() {
+        let mut found = CrateUpdates::default();
+        let krate = crate_("tool", "1.0.0", "registry+https://index.crates.io/");
+        // One that has a newer version, one that is current, and one whose index did not answer.
+        found.record(&krate, Ok(versions("1.0.0 1.1.0")));
+        found.record(&krate, Ok(versions("1.0.0")));
+        found.record(&krate, Err("registry 里没有这个包".into()));
+
+        assert_eq!(
+            found.answered, 2,
+            "only the two that were read count as answered"
+        );
+        assert_eq!(found.updates.len(), 1);
+        assert_eq!(found.failed.len(), 1);
+    }
+
+    #[test]
     fn a_crate_is_found_at_the_path_its_registry_files_it_under() {
         let cases = [
             ("a", "1/a"),
@@ -664,7 +778,7 @@ not json\n\
         let mirrored = Origin::Registry {
             index: Url::parse("https://mirrors.aliyun.com/crates.io-index/ca/rg/cargo-edit")
                 .unwrap(),
-            name: None,
+            from: RegistryFrom::CratesIo,
         };
         // The index is joined onto as a directory, whether or not its address ends in a slash.
         assert_eq!(origin(&git_form, Some(&config(MIRRORED))), Ok(mirrored));
@@ -672,13 +786,13 @@ not json\n\
             origin(&sparse_form, Some(&config(MIRRORED))).unwrap(),
             Origin::Registry {
                 index: Url::parse("https://mirrors.aliyun.com/crates.io-index/ju/st/just").unwrap(),
-                name: None,
+                from: RegistryFrom::CratesIo,
             }
         );
 
         let own = Origin::Registry {
             index: Url::parse("https://index.crates.io/ca/rg/cargo-edit").unwrap(),
-            name: None,
+            from: RegistryFrom::CratesIo,
         };
         assert_eq!(origin(&git_form, None), Ok(own.clone()));
         let unused =
@@ -696,7 +810,19 @@ not json\n\
             origin(&krate, Some(&config(MIRRORED))),
             Ok(Origin::Registry {
                 index: Url::parse("https://rsproxy.cn/index/st/ar/starship").unwrap(),
-                name: Some("rsproxy-sparse".into()),
+                from: RegistryFrom::Named("rsproxy-sparse".into()),
+            })
+        );
+        // Named only as a source: `--registry` would not know the name, so the address the
+        // source writes goes to `--index` instead. Without a source either, nothing says where
+        // the index is.
+        let source_only =
+            "[source.rsproxy-sparse]\nregistry = \"sparse+https://rsproxy.cn/index/\"\n";
+        assert_eq!(
+            origin(&krate, Some(&config(source_only))),
+            Ok(Origin::Registry {
+                index: Url::parse("https://rsproxy.cn/index/st/ar/starship").unwrap(),
+                from: RegistryFrom::Address("sparse+https://rsproxy.cn/index/".into()),
             })
         );
         assert_eq!(
@@ -935,13 +1061,50 @@ not json\n\
                 "rsproxy-sparse"
             ]
         );
-        // Without a registry to name, the update is refused rather than installed from elsewhere.
+        // A registry only a source names is addressed by its index instead.
+        let source_only =
+            config("[source.rsproxy-sparse]\nregistry = \"sparse+https://rsproxy.cn/index/\"\n");
         assert_eq!(
             update(
                 Path::new("/cargo"),
                 Path::new("/srv/cargo"),
                 &krate,
                 "1.25.0",
+                Some(&source_only),
+                host
+            )
+            .unwrap()
+            .args,
+            [
+                "install",
+                "starship",
+                "--version",
+                "1.25.0",
+                "--index",
+                "sparse+https://rsproxy.cn/index/",
+            ]
+        );
+        // Without one, and for a registry with a git index, the update is refused rather than
+        // installed from somewhere else.
+        assert_eq!(
+            update(
+                Path::new("/cargo"),
+                Path::new("/srv/cargo"),
+                &krate,
+                "1.25.0",
+                None,
+                host
+            )
+            .unwrap_err(),
+            "Cargo 配置里没有定义它所在的 registry，无法从原处更新"
+        );
+        let git = crate_("tool", "1.0.0", "registry+https://git.example.com/index");
+        assert_eq!(
+            update(
+                Path::new("/cargo"),
+                Path::new("/srv/cargo"),
+                &git,
+                "1.0.1",
                 None,
                 host
             )
@@ -1045,6 +1208,29 @@ not json\n\
         silent_thread.join().unwrap();
     }
 
+    #[test]
+    fn an_update_is_offered_only_while_the_same_install_is_still_there() {
+        let first = crate_("tool", "1.0.0", "registry+https://index.crates.io/");
+        let elsewhere = crate_("tool", "1.0.0", "registry+https://example.com/index/");
+        let updates = [CrateUpdate {
+            name: "tool".into(),
+            installed: "1.0.0".into(),
+            latest: "2.0.0".into(),
+            source: first.source.clone(),
+        }];
+
+        let installed = [first.clone(), elsewhere.clone()];
+        let offered: Vec<_> = outdated(&installed, &updates)
+            .map(|(krate, update)| (krate.source.clone(), update.latest.as_str()))
+            .collect();
+        assert_eq!(offered, [(first.source.clone(), "2.0.0")]);
+
+        // The same name at another version, or from another source, is another install.
+        let newer = crate_("tool", "1.1.0", "registry+https://index.crates.io/");
+        assert_eq!(outdated(&[elsewhere], &updates).count(), 0);
+        assert_eq!(outdated(&[newer], &updates).count(), 0);
+    }
+
     /// Asks the registries over the network: `cargo test -- --ignored`.
     #[test]
     #[ignore = "asks the registries over the network"]
@@ -1061,6 +1247,7 @@ not json\n\
         let found = check(&crates, Some(&config(aliyun)), None).unwrap();
 
         assert_eq!(found.checked, 2);
+        assert_eq!(found.answered, 1);
         assert_eq!(found.skipped, 0);
         assert_eq!(
             found.updates,
@@ -1068,6 +1255,7 @@ not json\n\
                 name: "ripgrep".into(),
                 installed: "14.1.0".into(),
                 latest: found.updates[0].latest.clone(),
+                source: CrateSource::Registry("https://index.crates.io/".into()),
             }]
         );
         assert!(

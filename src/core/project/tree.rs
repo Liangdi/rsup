@@ -167,6 +167,36 @@ impl LowerCase {
     }
 }
 
+/// A name for each entry that stays the same while a filter shows only some of them: the names
+/// from the root down to it, with siblings of one name told apart by the order they come in.
+///
+/// A version is not part of it, so a package that is updated keeps the name of its row.
+pub fn keys(entries: &[Entry]) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::with_capacity(entries.len());
+    // What is still open to take a dependency, innermost last, with the name of its row.
+    let mut open: Vec<(usize, String)> = Vec::new();
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for entry in entries {
+        while open.last().is_some_and(|(depth, _)| *depth >= entry.depth) {
+            open.pop();
+        }
+        let base = match open.last() {
+            Some((_, parent)) => format!("{parent}/{}", entry.name),
+            None => entry.name.clone(),
+        };
+        let count = seen.entry(base.clone()).or_insert(0);
+        *count += 1;
+        let key = if *count == 1 {
+            base
+        } else {
+            format!("{base}#{count}")
+        };
+        keys.push(key.clone());
+        open.push((entry.depth, key));
+    }
+    keys
+}
+
 /// The entry each entry hangs under, by where it is in `entries`.
 fn parents(entries: &[Entry]) -> Vec<Option<usize>> {
     let mut parents = vec![None; entries.len()];
@@ -195,7 +225,8 @@ fn entry(line: &str) -> Option<Entry> {
         .strip_suffix(" (*)")
         .map_or((rest, false), |rest| (rest, true));
     let (name, rest) = rest.split_once(" v")?;
-    let (version, detail) = match rest.rsplit_once(" (") {
+    // The detail starts right after the version; a path inside it may hold " (" of its own.
+    let (version, detail) = match rest.split_once(" (") {
         Some((version, detail)) if detail.ends_with(')') => {
             (version, Some(detail.trim_end_matches(')').to_string()))
         }
@@ -577,6 +608,15 @@ mod tests {
     }
 
     #[test]
+    fn a_path_with_spaces_and_parentheses_is_kept_whole_as_the_detail() {
+        let entry = entry("0app v0.3.1 (/tmp/a (1)/proj)").unwrap();
+
+        assert_eq!(entry.name, "app");
+        assert_eq!(entry.version, "0.3.1");
+        assert_eq!(entry.detail.as_deref(), Some("/tmp/a (1)/proj"));
+    }
+
+    #[test]
     fn the_tree_is_asked_for_without_writing_the_lock_file_and_without_dev_dependencies_unless_wanted()
      {
         let cargo = Cargo {
@@ -606,6 +646,32 @@ mod tests {
                 "normal,build"
             ]
         );
+    }
+
+    #[test]
+    fn a_row_is_named_by_the_way_down_to_it_and_not_by_its_place_in_a_filtered_view() {
+        let tree = parse(PRINTED, true);
+        let named = keys(&tree.entries);
+        assert_eq!(named[0], "app");
+        assert_eq!(named[1], "app/anyhow");
+        assert_eq!(named[2], "app/serde");
+        assert_eq!(named[3], "app/serde/serde_core");
+        assert_eq!(named[4], "app/serde/serde_derive");
+        // The same crate under two parents is two rows, each with its own name.
+        assert_eq!(named[5], "app/serde/serde_derive/proc-macro2");
+        assert_eq!(named[8], "app/serde/serde_derive/quote/proc-macro2");
+        assert_eq!(named[10], "app/thing");
+
+        // Two siblings of one name are told apart by their order.
+        let entry = |name: &str, depth: usize| Entry {
+            depth,
+            name: name.into(),
+            version: "1.0.0".into(),
+            detail: None,
+            repeated: false,
+        };
+        let twins = [entry("a", 0), entry("x", 1), entry("x", 1)];
+        assert_eq!(keys(&twins), ["a", "a/x", "a/x#2"]);
     }
 
     /// Reads this repository with the cargo that runs the tests, so that a cargo that prints

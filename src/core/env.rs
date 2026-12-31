@@ -140,12 +140,15 @@ fn report_field<'a>(output: &'a str, name: &str) -> Option<&'a str> {
 /// Apps launched from Finder or the Start menu do not inherit the shell's `PATH`, which is where
 /// rustup usually lives.
 pub fn rustup_program(cargo_home: &Path) -> PathBuf {
-    let local = cargo_home.join("bin").join(process::executable("rustup"));
-    if local.is_file() {
-        local
-    } else {
-        process::executable("rustup")
+    // Without a Cargo home there is no directory to look in: joining it would name a path
+    // relative to the directory rsup was started in.
+    if !cargo_home.as_os_str().is_empty() {
+        let local = cargo_home.join("bin").join(process::executable("rustup"));
+        if local.is_file() {
+            return local;
+        }
     }
+    process::executable("rustup")
 }
 
 /// rustup's own version, or `None` when it cannot be found or run.
@@ -383,6 +386,8 @@ mod tests {
         fs::create_dir_all(root.join("bin")).unwrap();
 
         assert_eq!(rustup_program(&root), process::executable("rustup"));
+        // Without a Cargo home at all, there is no relative `bin/rustup` to find.
+        assert_eq!(rustup_program(Path::new("")), process::executable("rustup"));
 
         let installed = root.join("bin").join(process::executable("rustup"));
         fs::write(&installed, "").unwrap();

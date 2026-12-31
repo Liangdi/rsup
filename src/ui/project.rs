@@ -1,7 +1,11 @@
 //! The Cargo project that is open: what it says of itself, what it depends on and which of that
 //! has a newer version, and its dependency tree.
 
-use std::{collections::BTreeSet, path::Path, rc::Rc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    rc::Rc,
+};
 
 use gpui_kit::{
     AnyElement, App, Context, Entity, FontWeight, IntoElement, Pixels, Render, SharedString,
@@ -58,11 +62,13 @@ pub struct ProjectPage {
     only_outdated: bool,
     tree: Entity<TreeState>,
     /// The rows of the tree as it is shown, each under the last row before it that is less deep.
-    /// A row's place among them is what the tree knows it by.
     shown: Vec<Entry>,
+    /// The names of the shown rows, by what the tree knows each of them as. They are the rows'
+    /// places in the whole tree, so a filter that leaves rows out does not change them.
+    shown_keys: Vec<String>,
     /// For each row of the tree, whether anything hangs under it.
     parents: Vec<bool>,
-    /// The rows that are open, by their place; `None` until a tree is laid eyes on.
+    /// The rows that are open, by their name; `None` until a tree is laid eyes on.
     expanded: Option<BTreeSet<String>>,
     /// What the tree was last built of, so that it is built again once that changes.
     built: Option<Built>,
@@ -106,6 +112,7 @@ impl ProjectPage {
             only_outdated: false,
             tree,
             shown: Vec::new(),
+            shown_keys: Vec::new(),
             parents: Vec::new(),
             expanded: None,
             built: None,
@@ -139,13 +146,14 @@ impl ProjectPage {
 
     /// What the filter says as it is typed: the tree shows the rows it matches.
     fn watch_filter(&mut self, cx: &mut Context<Self>) {
-        self.field_subscriptions.push(
-            cx.subscribe(&self.filter, |this, _, event: &InputEvent, cx| {
+        self.field_subscriptions.push(cx.subscribe(
+            &self.filter,
+            |this, _, event: &InputEvent, cx| {
                 if let InputEvent::Change = event {
                     this.sync_tree(cx);
                 }
-            }),
-        );
+            },
+        ));
     }
 
     /// Copies what the state says of the project into the table and, while it shows, the tree.
@@ -171,6 +179,9 @@ impl ProjectPage {
             Loadable::Loaded(info) => info.project.as_ref().ok(),
             _ => None,
         });
+        // A dependency name that has a single row is picked by its name; one the project asks
+        // for in several ways, each with a requirement of its own, by each row's identity.
+        let counts = dependency_name_counts(project);
         // A picked dependency that has nothing left to be updated to, or is gone, is no longer
         // picked. While the registries are asked again, what they said last still stands.
         if project.is_some()
@@ -182,24 +193,24 @@ impl ProjectPage {
                 Some(Loadable::Loaded(_))
             )
         {
-            let outdated: BTreeSet<&str> = state
+            let outdated: BTreeSet<String> = state
                 .upgradable_dependencies()
-                .map(|(dependency, _)| dependency.name.as_str())
+                .map(|(dependency, _)| dependency_key(dependency, &counts))
                 .collect();
-            self.picked.retain(|name| outdated.contains(name.as_str()));
+            self.picked.retain(|key| outdated.contains(key));
         }
         // A dependency picked in a project that is no longer open is not picked in this one, and
         // closing the project outright leaves nothing picked at all.
-        let known: BTreeSet<&str> = project
+        let known: BTreeSet<String> = project
             .map(|project| {
                 project
                     .dependencies
                     .iter()
-                    .map(|dependency| dependency.name.as_str())
+                    .map(|dependency| dependency_key(dependency, &counts))
                     .collect()
             })
             .unwrap_or_default();
-        self.picked.retain(|name| known.contains(name.as_str()));
+        self.picked.retain(|key| known.contains(key));
         let name_width = self.table.read(cx).delegate().name_width;
         let checked = matches!(
             state
@@ -228,6 +239,7 @@ impl ProjectPage {
                         .map(|dependency| {
                             let update = state.dependency_update(dependency);
                             Row {
+                                key: dependency_key(dependency, &counts),
                                 update: dependency
                                     .locked
                                     .as_deref()
@@ -314,7 +326,9 @@ impl ProjectPage {
         } else {
             (0..tree.entries.len()).collect()
         };
+        let keys = tree::keys(&tree.entries);
         let shown: Vec<Entry> = rows.iter().map(|at| tree.entries[*at].clone()).collect();
+        let shown_keys: Vec<String> = rows.iter().map(|at| keys[*at].clone()).collect();
         let parents: Vec<bool> = shown
             .windows(2)
             .map(|pair| pair[1].depth == pair[0].depth + 1)
@@ -323,7 +337,7 @@ impl ProjectPage {
         // A tree seen for the first time is open as far down as what the project depends on.
         let expanded = self
             .expanded
-            .get_or_insert_with(|| default_expanded(&shown));
+            .get_or_insert_with(|| default_expanded(&shown, &shown_keys));
         let built = Built {
             first: shown
                 .first()
@@ -336,8 +350,9 @@ impl ProjectPage {
         if self.built.as_ref() == Some(&built) {
             return;
         }
-        let items = items(&shown, &parents, &built.expanded, filtered);
+        let items = items(&shown, &shown_keys, &parents, &built.expanded, filtered);
         self.shown = shown;
+        self.shown_keys = shown_keys;
         self.parents = parents;
         self.tree.update(cx, |state, cx| state.set_items(items, cx));
         self.built = Some(built);
@@ -347,7 +362,7 @@ impl ProjectPage {
     fn expand_everything(&mut self, cx: &mut Context<Self>) {
         let opened = (0..self.parents.len())
             .filter(|at| self.parents[*at])
-            .map(|at| at.to_string())
+            .map(|at| self.shown_keys[at].clone())
             .collect();
         self.expanded = Some(opened);
         self.sync_tree(cx);
@@ -359,11 +374,11 @@ impl ProjectPage {
         self.sync_tree(cx);
     }
 
-    /// Picks `name` to be brought up to date together with the other picked dependencies, or
+    /// Picks `key` to be brought up to date together with the other picked dependencies, or
     /// unpicks it.
-    fn toggle_pick(&mut self, name: &str, cx: &mut Context<Self>) {
-        if !self.picked.insert(name.to_string()) {
-            self.picked.remove(name);
+    fn toggle_pick(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.picked.insert(key.to_string()) {
+            self.picked.remove(key);
         }
         self.sync_rows(cx);
         cx.notify();
@@ -420,18 +435,20 @@ const MIN_NAME_WIDTH: f32 = 140.;
 const INDENT: f32 = 16.;
 
 /// The rows open by default: the project and what it depends on directly.
-fn default_expanded(entries: &[Entry]) -> BTreeSet<String> {
+fn default_expanded(entries: &[Entry], keys: &[String]) -> BTreeSet<String> {
     entries
         .iter()
-        .enumerate()
-        .filter(|(_, entry)| entry.depth < 2)
-        .map(|(at, _)| at.to_string())
+        .zip(keys)
+        .filter(|(entry, _)| entry.depth < 2)
+        .map(|(_, key)| key.clone())
         .collect()
 }
 
-/// The tree the page shows: each row under the last row before it that is less deep.
+/// The tree the page shows: each row under the last row before it that is less deep. `keys` names
+/// each row, as the tree knows it and as what is open is kept.
 fn items(
     entries: &[Entry],
+    keys: &[String],
     parents: &[bool],
     expanded: &BTreeSet<String>,
     all_open: bool,
@@ -440,10 +457,11 @@ fn items(
     let mut roots = Vec::new();
     for (at, entry) in entries.iter().enumerate() {
         close(&mut open, &mut roots, entry.depth);
-        let opened = parents[at] && (all_open || expanded.contains(&at.to_string()));
+        let key = &keys[at];
+        let opened = parents[at] && (all_open || expanded.contains(key));
         open.push((
             entry.depth,
-            TreeItem::new(at.to_string(), format!("{} v{}", entry.name, entry.version))
+            TreeItem::new(key.clone(), format!("{} v{}", entry.name, entry.version))
                 .expanded(opened),
         ));
     }
@@ -867,6 +885,12 @@ impl ProjectPage {
                 let rows = Rc::new(Rows {
                     entries: self.shown.clone(),
                     parents: self.parents.clone(),
+                    positions: self
+                        .shown_keys
+                        .iter()
+                        .enumerate()
+                        .map(|(at, key)| (key.clone(), at))
+                        .collect(),
                     query,
                 });
                 let body = tree_view(&self.tree, move |_, entry: &TreeEntry, _, _, cx| {
@@ -969,6 +993,8 @@ struct Rows {
     entries: Vec<Entry>,
     /// Whether each row has a row hanging under it.
     parents: Vec<bool>,
+    /// Where each row stands among the rows shown, by the name the tree knows it by.
+    positions: BTreeMap<String, usize>,
     /// What the names are looked through for, in lower case; empty when for nothing.
     query: String,
 }
@@ -976,7 +1002,9 @@ struct Rows {
 /// One row of the tree: a package, its version, where it lives, and whether its dependencies were
 /// left out as shown above.
 fn tree_row(entry: &TreeEntry, rows: &Rc<Rows>, cx: &App) -> ListItem {
-    let at = entry.item().id.parse::<usize>().unwrap_or_default();
+    let Some(&at) = rows.positions.get(entry.item().id.as_ref()) else {
+        return ListItem::new(("tree-row", 0usize));
+    };
     let Some(data) = rows.entries.get(at) else {
         return ListItem::new(("tree-row", at));
     };
@@ -1184,7 +1212,7 @@ fn check_notes(found: &DependencyUpdates, outdated: usize) -> Vec<(Tone, String)
     let mut lines = Vec::new();
     // The dependencies that were asked about and answered: the ones that could not be asked are
     // said below, and are not among the ones that are up to date.
-    let answered = found.checked.saturating_sub(found.failed.len());
+    let answered = found.answered;
     if answered > 0 {
         let mut text = if outdated == 0 {
             tr!("project.checked.all_current", count = answered)
@@ -1222,6 +1250,9 @@ fn check_notes(found: &DependencyUpdates, outdated: usize) -> Vec<(Tone, String)
 
 /// A dependency as a row of the table shows it.
 struct Row {
+    /// What picks this row: the dependency's name, or its whole identity when the project asks
+    /// for the same crate in more than one way.
+    key: String,
     dependency: Dependency,
     /// The version an update would take it to, while the last check says there is one.
     update: Option<String>,
@@ -1277,7 +1308,7 @@ impl DependenciesDelegate {
         self.rows
             .iter()
             .filter(|row| row.update.is_some() || row.latest.is_some())
-            .map(|row| row.dependency.name.as_str())
+            .map(|row| row.key.as_str())
     }
 }
 
@@ -1324,7 +1355,7 @@ impl TableDelegate for DependenciesDelegate {
         let outdated = self.outdated().count();
         let picked = self
             .outdated()
-            .filter(|name| self.picked.contains(*name))
+            .filter(|key| self.picked.contains(*key))
             .count();
         let page = self.page.clone();
         Checkbox::new("pick-outdated")
@@ -1354,12 +1385,7 @@ impl TableDelegate for DependenciesDelegate {
                 // update or an upgrade.
                 let pickable = row.update.is_some() || row.latest.is_some();
                 if pickable {
-                    pick_cell(
-                        row,
-                        self.picked.contains(&dependency.name),
-                        self.busy,
-                        &self.page,
-                    )
+                    pick_cell(row, self.picked.contains(&row.key), self.busy, &self.page)
                 } else {
                     div().into_any_element()
                 }
@@ -1426,6 +1452,7 @@ impl TableDelegate for DependenciesDelegate {
             _ => {
                 let page = self.page.clone();
                 let name = dependency.name.clone();
+                let key = row.key.clone();
                 let (update, latest, busy) = (row.update.clone(), row.latest.clone(), self.busy);
                 let updating = self.updating.as_deref() == Some(name.as_str());
                 let mut cell = h_flex().w_full().justify_end().gap_1().pr_2();
@@ -1439,29 +1466,29 @@ impl TableDelegate for DependenciesDelegate {
                     let page = page.clone();
                     let name = name.clone();
                     cell = cell.child(
-                        Button::new(format!("upgrade/{}", name))
+                        Button::new(format!("upgrade/{}", key))
                             .small()
                             .outline()
                             .label(tr!("common.upgrade"))
                             .tooltip(tr!("project.upgrade.tip", name = name, latest = latest))
                             .disabled(busy)
                             .on_click(move |_, window, cx| {
-                                let names = [name.clone()];
-                                page.update(cx, |this, cx| this.upgrade(&names, window, cx))
+                                let chosen = [key.clone()];
+                                page.update(cx, |this, cx| this.upgrade(&chosen, window, cx))
                             }),
                     );
                 } else if let Some(update) = update {
                     let page = page.clone();
                     let name = name.clone();
                     cell = cell.child(
-                        Button::new(format!("update/{}", name))
+                        Button::new(format!("update/{}", key))
                             .small()
                             .outline()
                             .label(tr!("common.update"))
                             .tooltip(tr!("project.update.tip", name = name, update = update))
                             .disabled(busy)
                             .on_click(move |_, _, cx| {
-                                page.update(cx, |this, cx| this.update(&name, cx))
+                                page.update(cx, |this, cx| this.update(&key, cx))
                             }),
                     );
                 }
@@ -1477,7 +1504,7 @@ impl TableDelegate for DependenciesDelegate {
             match col_ix {
                 0 => match (
                     row.update.is_some() || row.latest.is_some(),
-                    self.picked.contains(&dependency.name),
+                    self.picked.contains(&row.key),
                 ) {
                     (true, true) => tr!("project.picked.cell"),
                     _ => String::new(),
@@ -1565,12 +1592,35 @@ impl TableDelegate for DependenciesDelegate {
 fn pick_cell(row: &Row, picked: bool, busy: bool, page: &Entity<ProjectPage>) -> AnyElement {
     let page = page.clone();
     let name = row.dependency.name.clone();
-    Checkbox::new(format!("pick/{}", name))
+    let key = row.key.clone();
+    Checkbox::new(format!("pick/{}", key))
         .checked(picked)
         .disabled(busy)
         .accessibility_label(tr!("project.pick.label", name = name))
-        .on_click(move |_, _, cx| page.update(cx, |this, cx| this.toggle_pick(&name, cx)))
+        .on_click(move |_, _, cx| page.update(cx, |this, cx| this.toggle_pick(&key, cx)))
         .into_any_element()
+}
+
+/// How many rows of `project` carry each dependency name.
+fn dependency_name_counts(project: Option<&Project>) -> BTreeMap<&str, usize> {
+    let mut counts = BTreeMap::new();
+    for dependency in project
+        .into_iter()
+        .flat_map(|project| &project.dependencies)
+    {
+        *counts.entry(dependency.name.as_str()).or_insert(0usize) += 1;
+    }
+    counts
+}
+
+/// What picks `dependency` among the rows of its project: its name while it is the only row of
+/// that name, else its whole identity, so that another row of the same crate is left alone.
+fn dependency_key(dependency: &Dependency, counts: &BTreeMap<&str, usize>) -> String {
+    if counts.get(dependency.name.as_str()).copied().unwrap_or(0) > 1 {
+        dependency.id()
+    } else {
+        dependency.name.clone()
+    }
 }
 
 /// The version the lock file holds, and where an update would take it.
@@ -2416,9 +2466,10 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let none = BTreeSet::new();
+        let keys: Vec<String> = (0..tree.entries.len()).map(|at| at.to_string()).collect();
 
         // Open, every row hangs where the tree has it.
-        let all = items(&tree.entries, &parents, &none, true);
+        let all = items(&tree.entries, &keys, &parents, &none, true);
         assert_eq!(all.len(), 1);
         let root = &all[0];
         assert!(root.is_expanded());
@@ -2432,7 +2483,7 @@ mod tests {
         assert!(!root.children[0].is_expanded());
 
         // Closed, every row still hangs where the tree has it: what is open only says what shows.
-        let closed = items(&tree.entries, &parents, &none, false);
+        let closed = items(&tree.entries, &keys, &parents, &none, false);
         assert_eq!((closed.len(), closed[0].children.len()), (1, 4));
         assert!(!closed[0].is_expanded());
         assert_eq!(ids(&closed[0].children[2].children), ["4", "5"]);
@@ -2440,6 +2491,7 @@ mod tests {
         // Open as far as the project's dependencies, and no further.
         let some = items(
             &tree.entries,
+            &keys,
             &parents,
             &["0".to_string(), "3".to_string(), "6".to_string()]
                 .into_iter()
@@ -2470,7 +2522,14 @@ mod tests {
             repeated: false,
         };
         let workspace = [entry("a", 0), entry("x", 1), entry("b", 0), entry("y", 1)];
-        let both = items(&workspace, &[true, false, true, false], &none, true);
+        let workspace_keys: Vec<String> = (0..workspace.len()).map(|at| at.to_string()).collect();
+        let both = items(
+            &workspace,
+            &workspace_keys,
+            &[true, false, true, false],
+            &none,
+            true,
+        );
         assert_eq!(ids(&both), ["0", "2"]);
         assert_eq!(ids(&both[0].children), ["1"]);
         assert_eq!(ids(&both[1].children), ["3"]);
@@ -2627,6 +2686,7 @@ mod tests {
         // What could not be asked is said, with why.
         let mut refused = found.clone();
         refused.checked = 0;
+        refused.answered = 0;
         refused.skipped = 0;
         refused.found.clear();
         refused
@@ -2638,6 +2698,27 @@ mod tests {
                 Tone::Danger,
                 "无法检查：tool（registry 要求登录）".to_string()
             )]
+        );
+
+        // One that could not be asked before any request was made is reported, and does not take
+        // the ones that were asked and answered with it.
+        let mut partly = found.clone();
+        partly.checked = 2;
+        partly.answered = 2;
+        partly.skipped = 0;
+        partly.found.clear();
+        partly
+            .failed
+            .push(("tool".into(), "没有定义这个 registry".into()));
+        assert_eq!(
+            note(&partly, 0),
+            [
+                (Tone::Muted, "上次检查：2 个依赖都已是最新".to_string()),
+                (
+                    Tone::Danger,
+                    "无法检查：tool（没有定义这个 registry）".to_string()
+                ),
+            ]
         );
 
         // Nothing from a registry leaves nothing to check.

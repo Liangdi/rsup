@@ -94,12 +94,29 @@ impl LockFile {
             })
             .filter_map(|reference| match &reference.version {
                 Some(version) => Some(version.clone()),
-                // Written by name alone, because the file holds only one package of that name.
-                None => self
-                    .packages
-                    .iter()
-                    .find(|package| package.name == reference.name)
-                    .map(|package| package.version.clone()),
+                // Written by name alone, because the file normally holds only one package of that
+                // name; where it holds several, the one from the dependency's source is meant.
+                None => {
+                    let same: Vec<&Locked> = self
+                        .packages
+                        .iter()
+                        .filter(|package| package.name == reference.name)
+                        .collect();
+                    let suited: Vec<&Locked> = same
+                        .iter()
+                        .copied()
+                        .filter(|package| package_suits(package, &dependency.origin))
+                        .collect();
+                    match suited.as_slice() {
+                        [] if same.len() == 1 => Some(same[0].version.clone()),
+                        [] => None,
+                        many => many
+                            .iter()
+                            .copied()
+                            .max_by(|a, b| by_version(&a.version, &b.version))
+                            .map(|package| package.version.clone()),
+                    }
+                }
             })
             .collect()
     }
@@ -109,7 +126,24 @@ impl LockFile {
         self.packages.len()
     }
 
+    /// Every version of `dependency` the file holds from where the dependency comes, oldest
+    /// first: a version only a transitive package uses is included too.
+    pub fn versions_of_dependency(&self, dependency: &Dependency) -> Vec<String> {
+        let mut versions: Vec<String> = self
+            .packages
+            .iter()
+            .filter(|package| {
+                package.name == dependency.name && package_suits(package, &dependency.origin)
+            })
+            .map(|package| package.version.clone())
+            .collect();
+        versions.sort_by(|a, b| by_version(a, b));
+        versions.dedup();
+        versions
+    }
+
     /// Every version of the package called `name` the file holds.
+    #[cfg(test)]
     pub fn versions_of(&self, name: &str) -> Vec<String> {
         let mut versions: Vec<String> = self
             .packages
@@ -181,6 +215,15 @@ fn address(source: &str) -> &str {
     source
         .split_once('+')
         .map_or(source, |(_, address)| address)
+}
+
+/// Whether a package of the lock file comes from where a dependency with `origin` comes from.
+fn package_suits(package: &Locked, origin: &Origin) -> bool {
+    match &package.source {
+        Some(source) => suits(source, origin),
+        // A package in a local directory has no source in the lock file.
+        None => matches!(origin, Origin::Path),
+    }
 }
 
 /// Whether a package from `source` is where a dependency with `origin` comes from.
@@ -378,6 +421,40 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
     }
 
     #[test]
+    fn the_versions_of_a_dependency_are_all_those_from_its_own_source() {
+        let lock = LockFile::parse(
+            Path::new("/w/Cargo.lock"),
+            r#"
+[[package]]
+name = "tool"
+version = "1.0.0"
+source = "sparse+https://a.example/index/"
+
+[[package]]
+name = "tool"
+version = "1.2.0"
+source = "sparse+https://a.example/index/"
+
+[[package]]
+name = "tool"
+version = "2.0.0"
+source = "sparse+https://b.example/index/"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            lock.versions_of_dependency(&dependency(
+                "tool",
+                Origin::Registry {
+                    source: "sparse+https://a.example/index/".into()
+                }
+            )),
+            ["1.0.0", "1.2.0"]
+        );
+    }
+
+    #[test]
     fn a_file_that_is_not_a_lock_file_is_refused() {
         let broken = LockFile::parse(Path::new("/w/Cargo.lock"), "[package\n").unwrap_err();
         assert!(
@@ -409,6 +486,71 @@ name = "a"
                 .unwrap()
                 .packages,
             Vec::new()
+        );
+    }
+
+    #[test]
+    fn a_versionless_reference_of_a_name_with_several_packages_follows_its_source() {
+        let lock = LockFile::parse(
+            Path::new("/w/Cargo.lock"),
+            r#"
+[[package]]
+name = "app"
+version = "1.0.0"
+dependencies = ["tool"]
+
+[[package]]
+name = "tool"
+version = "1.0.0"
+source = "sparse+https://a.example/index/"
+
+[[package]]
+name = "tool"
+version = "2.0.0"
+source = "sparse+https://b.example/index/"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            lock.locked(
+                "app",
+                "1.0.0",
+                &dependency(
+                    "tool",
+                    Origin::Registry {
+                        source: "sparse+https://b.example/index/".into()
+                    }
+                )
+            ),
+            Some("2.0.0".into())
+        );
+        assert_eq!(
+            lock.locked(
+                "app",
+                "1.0.0",
+                &dependency(
+                    "tool",
+                    Origin::Registry {
+                        source: "sparse+https://a.example/index/".into()
+                    }
+                )
+            ),
+            Some("1.0.0".into())
+        );
+        // No package of that name is from where the dependency comes: nothing is guessed.
+        assert_eq!(
+            lock.locked(
+                "app",
+                "1.0.0",
+                &dependency(
+                    "tool",
+                    Origin::Registry {
+                        source: "sparse+https://c.example/index/".into()
+                    }
+                )
+            ),
+            None
         );
     }
 

@@ -6,6 +6,7 @@
 
 use std::{
     borrow::Cow,
+    ffi::OsStr,
     io::{self, IsTerminal, Write},
     path::PathBuf,
     process::ExitCode,
@@ -13,9 +14,9 @@ use std::{
 
 use crate::{
     core::{
-        self, CrateUpdate, CrateUpdates, Snapshot, crate_updates,
+        self, CrateUpdates, Snapshot, crate_updates,
         process::{self, Invocation},
-        project::{self, Cargo, Dependency, DependencyUpdate, Project, updates},
+        project::{self, Cargo, Project, updates},
     },
     tr,
 };
@@ -27,6 +28,8 @@ pub enum Command {
     Update(Scope),
     Help,
     Version,
+    /// Opens the window on the project in `PathBuf`; only the GUI handles it.
+    Open(PathBuf),
 }
 
 /// Which parts of the installation a command covers. Both are on by default.
@@ -42,50 +45,80 @@ pub struct Scope {
 
 /// Parses the arguments after the program name.
 ///
-/// `Ok(None)` means no command was given, so the caller opens the window as before; `rsup <目录>`
-/// still opens the window with that project.
-pub fn parse(args: &[String]) -> Result<Option<Command>, String> {
+/// `Ok(None)` means no command was given, so the caller opens the window as before. A single
+/// argument that names a directory, or that is a non-UTF-8 path, also opens the window on that
+/// directory's project: `rsup <目录>`.
+pub fn parse<T: AsRef<OsStr>>(args: &[T]) -> Result<Option<Command>, String> {
     let Some(first) = args.first() else {
         return Ok(None);
     };
-    match first.as_str() {
-        "check" | "update" => {
-            let mut scope = Scope::default();
-            let mut default_scope = true;
-            for arg in &args[1..] {
-                match arg.as_str() {
-                    "--global" | "-g" => {
-                        default_scope = false;
-                        scope.global = true;
-                    }
-                    "--project" | "-p" => {
-                        default_scope = false;
-                        scope.project = true;
-                    }
-                    "--yes" | "-y" => scope.yes = true,
-                    "--help" | "-h" => return Ok(Some(Command::Help)),
-                    "--version" | "-V" => return Ok(Some(Command::Version)),
-                    _ if arg.starts_with('-') => {
-                        return Err(tr!("cli.unknown_option", option = arg));
-                    }
-                    _ if scope.directory.is_none() => scope.directory = Some(PathBuf::from(arg)),
-                    _ => return Err(tr!("cli.too_many_arguments")),
-                }
-            }
-            if default_scope {
+    let first = first.as_ref();
+    if let Some(name) = first.to_str() {
+        match name {
+            "check" | "update" => return parse_scope(name, &args[1..]),
+            "help" | "--help" | "-h" => return Ok(Some(Command::Help)),
+            "--version" | "-V" => return Ok(Some(Command::Version)),
+            _ => {}
+        }
+    }
+    let shown = first.to_string_lossy();
+    if shown.starts_with('-') {
+        return Err(tr!("cli.unknown_command", command = shown));
+    }
+    if args.len() > 1 {
+        return Err(tr!("cli.too_many_arguments"));
+    }
+    let directory = PathBuf::from(first);
+    if directory.is_dir() {
+        return Ok(Some(Command::Open(directory)));
+    }
+    // A path that is not there is a missing directory; a bare word is a mistyped command.
+    let path_like = directory.is_absolute()
+        || shown.contains('/')
+        || shown.contains(std::path::MAIN_SEPARATOR)
+        || shown.starts_with('.');
+    if path_like {
+        Err(tr!("cli.no_directory", path = directory.display()))
+    } else {
+        Err(tr!("cli.unknown_command", command = shown))
+    }
+}
+
+/// The options of `check` and `update`, which take the same ones.
+fn parse_scope<T: AsRef<OsStr>>(name: &str, rest: &[T]) -> Result<Option<Command>, String> {
+    let mut scope = Scope::default();
+    let mut default_scope = true;
+    for arg in rest {
+        let arg = arg.as_ref();
+        let shown = arg.to_string_lossy();
+        match shown.as_ref() {
+            "--global" | "-g" => {
+                default_scope = false;
                 scope.global = true;
+            }
+            "--project" | "-p" => {
+                default_scope = false;
                 scope.project = true;
             }
-            Ok(Some(if first == "check" {
-                Command::Check(scope)
-            } else {
-                Command::Update(scope)
-            }))
+            "--yes" | "-y" => scope.yes = true,
+            "--help" | "-h" => return Ok(Some(Command::Help)),
+            "--version" | "-V" => return Ok(Some(Command::Version)),
+            option if option.starts_with('-') => {
+                return Err(tr!("cli.unknown_option", option = option));
+            }
+            _ if scope.directory.is_none() => scope.directory = Some(PathBuf::from(arg)),
+            _ => return Err(tr!("cli.too_many_arguments")),
         }
-        "help" | "--help" | "-h" => Ok(Some(Command::Help)),
-        "--version" | "-V" => Ok(Some(Command::Version)),
-        _ => Err(tr!("cli.unknown_command", command = first)),
     }
+    if default_scope {
+        scope.global = true;
+        scope.project = true;
+    }
+    Ok(Some(if name == "check" {
+        Command::Check(scope)
+    } else {
+        Command::Update(scope)
+    }))
 }
 
 /// The help shown for `rsup help`, `rsup --help`, and a usage error.
@@ -128,6 +161,10 @@ pub fn run(command: Command) -> ExitCode {
         }
         Command::Version => {
             println!("rsup {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Command::Open(directory) => {
+            crate::ui::launch(Some(directory));
             ExitCode::SUCCESS
         }
         Command::Check(scope) => {
@@ -295,7 +332,9 @@ fn check_global(ctx: &Context, outcome: &mut CheckOutcome) -> bool {
         }
         Ok(found) => {
             let failed = report_global(&found);
-            outcome.has_updates |= outdated_crates(crates, &found).next().is_some();
+            outcome.has_updates |= crate_updates::outdated(crates, &found.updates)
+                .next()
+                .is_some();
             outcome.global = Some(found);
             failed
         }
@@ -344,10 +383,7 @@ fn check_project(ctx: &Context, outcome: &mut CheckOutcome) -> bool {
             return true;
         }
     };
-    println!(
-        "{}",
-        tr!("cli.project.title", path = loaded.root.display())
-    );
+    println!("{}", tr!("cli.project.title", path = loaded.root.display()));
     let config = project::configuration(&loaded.root, ctx.global_config());
     match updates::check(&loaded.project, config.as_ref(), ctx.credentials()) {
         Err(reason) => {
@@ -356,7 +392,7 @@ fn check_project(ctx: &Context, outcome: &mut CheckOutcome) -> bool {
         }
         Ok(found) => {
             let failed = report_project(&loaded.project, &found);
-            outcome.has_updates |= outdated_dependencies(&loaded.project, &found)
+            outcome.has_updates |= updates::outdated(&loaded.project.dependencies, &found.found)
                 .next()
                 .is_some();
             outcome.project = Some(found);
@@ -369,34 +405,40 @@ fn report_project(project: &Project, found: &updates::DependencyUpdates) -> bool
     let mut outdated = 0;
     let mut beyond = 0;
     for dependency in &project.dependencies {
-        let Some(update) = found.found.iter().find(|update| update.is_about(dependency)) else {
+        let Some(update) = found
+            .found
+            .iter()
+            .find(|update| update.is_about(dependency))
+        else {
             continue;
         };
-        let Some(locked) = dependency.locked.as_deref() else {
-            continue;
-        };
-        if let Some(compatible) = update.update_for(locked) {
-            outdated += 1;
-            println!(
-                "{}",
-                tr!(
-                    "cli.update.line",
-                    name = dependency.name,
-                    from = locked,
-                    to = compatible
-                )
-            );
-        } else if let Some(latest) = &update.latest {
-            beyond += 1;
-            println!(
-                "{}",
-                tr!(
-                    "cli.beyond.line",
-                    name = dependency.name,
-                    from = locked,
-                    to = latest
-                )
-            );
+        match update.reach_for(dependency) {
+            Some(updates::Reach::Update(next)) => {
+                outdated += 1;
+                println!(
+                    "{}",
+                    tr!(
+                        "cli.update.line",
+                        name = dependency.name,
+                        from = dependency.locked.as_deref().unwrap_or_default(),
+                        to = next
+                    )
+                );
+            }
+            Some(updates::Reach::Upgrade(latest)) => {
+                beyond += 1;
+                let unlocked = tr!("project.version.unlocked");
+                println!(
+                    "{}",
+                    tr!(
+                        "cli.beyond.line",
+                        name = dependency.name,
+                        from = dependency.locked.as_deref().unwrap_or(&unlocked),
+                        to = latest
+                    )
+                );
+            }
+            None => {}
         }
     }
     if outdated == 0 && beyond == 0 {
@@ -422,10 +464,18 @@ fn report_project(project: &Project, found: &updates::DependencyUpdates) -> bool
 fn update_with(scope: &Scope, ctx: &Context, checked: Option<&CheckOutcome>) -> ExitCode {
     let mut failures = Vec::new();
     if scope.global {
-        update_global(ctx, checked.and_then(|outcome| outcome.global.as_ref()), &mut failures);
+        update_global(
+            ctx,
+            checked.and_then(|outcome| outcome.global.as_ref()),
+            &mut failures,
+        );
     }
     if scope.project {
-        update_project(ctx, checked.and_then(|outcome| outcome.project.as_ref()), &mut failures);
+        update_project(
+            ctx,
+            checked.and_then(|outcome| outcome.project.as_ref()),
+            &mut failures,
+        );
     }
     for failure in &failures {
         eprintln!("{failure}");
@@ -467,7 +517,7 @@ fn update_global(ctx: &Context, checked: Option<&CrateUpdates>, failures: &mut V
     let cargo_home = &ctx.snapshot.paths.cargo_home.path;
     let host = ctx.snapshot.host_triple.as_deref();
     let mut updated = 0;
-    for (krate, change) in outdated_crates(crates, &found) {
+    for (krate, change) in crate_updates::outdated(crates, &found.updates) {
         let invocation = match crate_updates::update(
             &cargo,
             cargo_home,
@@ -478,45 +528,27 @@ fn update_global(ctx: &Context, checked: Option<&CrateUpdates>, failures: &mut V
         ) {
             Ok(invocation) => invocation,
             Err(reason) => {
-                failures.push(tr!(
-                    "state.crates.update.failed",
-                    name = krate.name,
-                    reason = reason
-                ));
+                failures.push(crate_updates::update_failed(&krate.name, &reason));
                 continue;
             }
         };
         println!(
             "{}",
-            tr!(
-                "state.crates.update.heading",
-                name = krate.name,
-                version = krate.version,
-                latest = change.latest
-            )
+            crate_updates::update_heading(&krate.name, &krate.version, &change.latest)
         );
         match execute(&invocation) {
             Ok(true) => {
                 updated += 1;
                 println!(
                     "{}",
-                    tr!(
-                        "state.crates.update.done",
-                        name = krate.name,
-                        latest = change.latest
-                    )
+                    crate_updates::update_done(&krate.name, &change.latest)
                 );
             }
-            Ok(false) => failures.push(tr!(
-                "state.crates.update.failed",
-                name = krate.name,
-                reason = tr!("cli.command.failed")
+            Ok(false) => failures.push(crate_updates::update_failed(
+                &krate.name,
+                &tr!("cli.command.failed"),
             )),
-            Err(reason) => failures.push(tr!(
-                "state.crates.update.failed",
-                name = krate.name,
-                reason = reason
-            )),
+            Err(reason) => failures.push(crate_updates::update_failed(&krate.name, &reason)),
         }
     }
     if updated == 0 && failures.is_empty() {
@@ -540,10 +572,7 @@ fn update_project(
             return;
         }
     };
-    println!(
-        "{}",
-        tr!("cli.project.title", path = loaded.root.display())
-    );
+    println!("{}", tr!("cli.project.title", path = loaded.root.display()));
     let cargo = match &loaded.cargo {
         Some(cargo) => cargo.clone(),
         None => match ctx.snapshot.cargo() {
@@ -571,85 +600,37 @@ fn update_project(
     for (name, reason) in &found.failed {
         failures.push(tr!("cli.check.failure", name = name, reason = reason));
     }
-    let outdated: Vec<_> = outdated_dependencies(&loaded.project, &found).collect();
+    let outdated: Vec<_> = updates::outdated(&loaded.project.dependencies, &found.found).collect();
     let mut updated = 0;
     for (dependency, _, next) in &outdated {
         let invocation = updates::update(&cargo, &loaded.project, dependency);
         println!(
             "{}",
-            tr!(
-                "state.deps.update.heading",
-                name = dependency.name,
-                locked = dependency.locked.as_deref().unwrap_or(""),
-                next = next
+            updates::update_heading(
+                &dependency.name,
+                dependency.locked.as_deref().unwrap_or_default(),
+                next
             )
         );
         match execute(&invocation) {
             Ok(true) => {
                 updated += 1;
-                println!("{}", tr!("state.deps.update.done", name = dependency.name));
+                println!("{}", updates::update_done(&dependency.name));
             }
-            Ok(false) => failures.push(tr!(
-                "state.deps.update.failed",
-                name = dependency.name,
-                reason = tr!("cli.command.failed")
+            Ok(false) => failures.push(updates::update_failed(
+                &dependency.name,
+                &tr!("cli.command.failed"),
             )),
-            Err(reason) => failures.push(tr!(
-                "state.deps.update.failed",
-                name = dependency.name,
-                reason = reason
-            )),
+            Err(reason) => failures.push(updates::update_failed(&dependency.name, &reason)),
         }
     }
-    let beyond = beyond_dependencies(&loaded.project, &found).count();
+    let beyond = updates::beyond(&loaded.project.dependencies, &found.found).count();
     if beyond > 0 {
         println!("{}", tr!("cli.update.beyond_hint", count = beyond));
     }
     if updated == 0 && failures.is_empty() {
         println!("{}", tr!("cli.current"));
     }
-}
-
-/// The crates whose installed version still matches what was checked, with the version to install.
-fn outdated_crates<'a>(
-    crates: &'a [core::InstalledCrate],
-    found: &'a CrateUpdates,
-) -> impl Iterator<Item = (&'a core::InstalledCrate, &'a CrateUpdate)> {
-    found.updates.iter().filter_map(move |update| {
-        let krate = crates.iter().find(|krate| krate.name == update.name)?;
-        (krate.version == update.installed).then_some((krate, update))
-    })
-}
-
-/// The dependencies whose lock file still holds the version that was checked, with the newest
-/// version their requirement admits.
-fn outdated_dependencies<'a>(
-    project: &'a Project,
-    found: &'a updates::DependencyUpdates,
-) -> impl Iterator<Item = (&'a Dependency, &'a DependencyUpdate, &'a str)> {
-    project.dependencies.iter().filter_map(move |dependency| {
-        let update = found.found.iter().find(|update| update.is_about(dependency))?;
-        let locked = dependency.locked.as_deref()?;
-        update
-            .update_for(locked)
-            .map(|next| (dependency, update, next))
-    })
-}
-
-/// The dependencies whose newest version needs a change to `Cargo.toml`, counted for the hint.
-fn beyond_dependencies<'a>(
-    project: &'a Project,
-    found: &'a updates::DependencyUpdates,
-) -> impl Iterator<Item = &'a Dependency> {
-    project.dependencies.iter().filter(move |dependency| {
-        let Some(update) = found.found.iter().find(|update| update.is_about(dependency)) else {
-            return false;
-        };
-        let Some(locked) = dependency.locked.as_deref() else {
-            return false;
-        };
-        update.update_for(locked).is_none() && update.latest.is_some()
-    })
 }
 
 /// Runs cargo in the caller's terminal, returning whether it succeeded.
@@ -670,6 +651,7 @@ fn exit(failed: bool) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tr;
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_string()).collect()
@@ -677,7 +659,7 @@ mod tests {
 
     #[test]
     fn no_arguments_opens_the_window() {
-        assert_eq!(parse(&[]), Ok(None));
+        assert_eq!(parse::<String>(&[]), Ok(None));
     }
 
     #[test]
@@ -775,4 +757,49 @@ mod tests {
         assert!(parse(&args(&["check", "/one", "/two"])).is_err());
     }
 
+    #[test]
+    fn a_directory_is_understood_as_the_project_to_open() {
+        let directory = std::env::temp_dir();
+        assert_eq!(
+            parse(&args(&[directory.to_str().unwrap()])),
+            Ok(Some(Command::Open(directory.clone())))
+        );
+
+        // A path that is not there is told apart from a mistyped command.
+        let missing = directory.join("rsup-no-such-directory");
+        assert_eq!(
+            parse(&args(&[missing.to_str().unwrap()])),
+            Err(tr!("cli.no_directory", path = missing.display()))
+        );
+        // Only one directory can be opened.
+        let shown = directory.to_str().unwrap();
+        assert_eq!(
+            parse(&args(&[shown, shown])),
+            Err(tr!("cli.too_many_arguments"))
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_directory_that_is_not_utf8_is_kept_as_it_is() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt as _};
+
+        let directory = std::env::temp_dir().join(OsString::from_vec(b"rsup-dir-\xff".to_vec()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let raw: Vec<OsString> = vec![directory.clone().into_os_string()];
+
+        assert_eq!(parse(&raw), Ok(Some(Command::Open(directory.clone()))));
+
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// `args()` panics on such an argument; one that is not UTF-8 is reported instead.
+    #[cfg(unix)]
+    #[test]
+    fn an_argument_that_is_not_utf8_is_reported_and_does_not_panic() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let raw = vec![std::ffi::OsString::from_vec(b"rsup-\xff".to_vec())];
+        assert!(parse(&raw).is_err());
+    }
 }

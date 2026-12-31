@@ -13,6 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::tr;
+
 /// Upper bound for one `rustup` / `rustc` invocation that only reports; they normally finish in
 /// milliseconds.
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -40,6 +42,8 @@ pub struct Invocation {
     pub directory: Option<PathBuf>,
     /// What the command is to find in its environment, over what rsup itself has.
     pub env: Vec<(String, OsString)>,
+    /// How long a command followed as a job may run; `None` when it may take as long as it needs.
+    pub timeout: Option<Duration>,
 }
 
 impl Invocation {
@@ -49,12 +53,20 @@ impl Invocation {
             args: args.iter().map(|arg| (*arg).to_string()).collect(),
             directory: None,
             env: Vec::new(),
+            timeout: None,
         }
     }
 
     /// Runs the command in `directory` instead of wherever rsup itself was started.
     pub fn in_directory(mut self, directory: impl Into<PathBuf>) -> Self {
         self.directory = Some(directory.into());
+        self
+    }
+
+    /// Gives the command at most `timeout` to finish when it is followed as a job; one that
+    /// takes longer is ended together with what it started.
+    pub fn within(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
         self
     }
 
@@ -97,13 +109,14 @@ pub fn run_within(invocation: &Invocation, timeout: Duration) -> io::Result<Comm
             Some(status) => break status,
             None if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
             None => {
-                let _ = child.kill();
+                kill_tree(&mut child);
                 let _ = child.wait();
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    format!(
-                        "{} did not finish within {timeout:?}",
-                        invocation.program.display()
+                    tr!(
+                        "core.process.timeout",
+                        program = invocation.program.display(),
+                        timeout = format!("{timeout:?}")
                     ),
                 ));
             }
@@ -142,8 +155,52 @@ fn spawn(invocation: &Invocation) -> io::Result<Child> {
     }
     command.envs(invocation.env.iter().map(|(name, value)| (name, value)));
     hide_console_window(&mut command);
+    // Its own process group, so that killing it can take everything it started with it: cargo
+    // and rustup run rustc and downloads of their own, which a kill of the child alone leaves
+    // running in the background.
+    isolate_process_group(&mut command);
     command.spawn()
 }
+
+/// Ends `child` and every process it started.
+fn kill_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        // SAFETY: `kill` is given a negative pid, which is the process group the child leads
+        // (`isolate_process_group`), and the number every Unix gives SIGKILL.
+        const SIGKILL: i32 = 9;
+        let pid = child.id() as i32;
+        if pid > 0 {
+            unsafe { kill(-pid, SIGKILL) };
+        }
+    }
+    #[cfg(windows)]
+    {
+        // Windows has no process group to signal: `taskkill /T` walks the tree itself.
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+#[cfg(unix)]
+fn isolate_process_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt as _;
+
+    command.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn isolate_process_group(_: &mut Command) {}
 
 fn drain(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<String> {
     thread::spawn(move || {
@@ -151,8 +208,53 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<String>
         if let Some(mut pipe) = pipe {
             let _ = pipe.read_to_end(&mut bytes);
         }
-        String::from_utf8_lossy(&bytes).into_owned()
+        clean(&String::from_utf8_lossy(&bytes), true)
     })
+}
+
+/// Takes ANSI escape sequences and control characters out of what a command wrote, leaving tabs
+/// and, where `keep_newlines` is set, line breaks: rsup shows command output as plain text.
+fn clean(text: &str, keep_newlines: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => match chars.peek().copied() {
+                // CSI: parameters and intermediates up to a final byte in `@`..=`~`.
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                // OSC: a title or link, ended by BEL or ESC `\`.
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\u{7}' {
+                            break;
+                        }
+                        if next == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // Any other escape takes the character after it as part of itself.
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            },
+            '\t' => out.push(c),
+            '\n' | '\r' if keep_newlines => out.push(c),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// A command that has been started and reports its output while it runs.
@@ -249,11 +351,11 @@ impl Running {
         }
     }
 
-    /// Ends the command.
+    /// Ends the command, and whatever it started.
     pub fn kill(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let RunningState::Running(child) = &mut *state {
-            let _ = child.kill();
+            kill_tree(child);
         }
     }
 }
@@ -302,7 +404,9 @@ fn collect(pipe: Option<impl Read + Send + 'static>, output: &Weak<Output>) {
 }
 
 fn keep_line(output: &Weak<Output>, bytes: Vec<u8>) {
-    let line = String::from_utf8_lossy(&bytes).trim().to_string();
+    let line = clean(&String::from_utf8_lossy(&bytes), false)
+        .trim()
+        .to_string();
     if line.is_empty() {
         return;
     }
@@ -352,7 +456,7 @@ impl CommandOutput {
 
     fn describe_failure(&self) -> String {
         explain(self.stderr.lines().chain(self.stdout.lines()))
-            .unwrap_or_else(|| "exited with a non-zero status".to_string())
+            .unwrap_or_else(|| tr!("core.process.status"))
     }
 }
 
@@ -415,7 +519,7 @@ mod tests {
             stdout: String::new(),
             stderr: "\n".into(),
         };
-        assert_eq!(output.describe_failure(), "exited with a non-zero status");
+        assert_eq!(output.describe_failure(), "命令以非零状态退出");
     }
 
     #[cfg(unix)]
@@ -480,6 +584,7 @@ mod tests {
                     ("CARGO_TERM_PROGRESS_WHEN".into(), "always".into()),
                     ("CARGO_TERM_PROGRESS_WIDTH".into(), "100".into()),
                 ],
+                timeout: None,
             }
         );
     }
@@ -584,6 +689,29 @@ mod tests {
         assert_eq!(slow.kind(), io::ErrorKind::TimedOut);
     }
 
+    #[test]
+    fn escape_sequences_and_control_characters_are_taken_out() {
+        assert_eq!(
+            clean("\u{1b}[31merror\u{1b}[0m: bad\u{7}\tline", false),
+            "error: bad\tline"
+        );
+        assert_eq!(clean("a\u{1b}]0;title\u{7}b", false), "ab");
+        assert_eq!(clean("a\nb\rc", true), "a\nb\rc");
+        assert_eq!(clean("a\nb", false), "ab");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_s_coloured_output_is_captured_without_the_colours() {
+        let output = run(
+            Path::new("sh"),
+            &["-c", "printf '\\033[31merror\\033[0m: bad\\007\\n'"],
+        )
+        .unwrap();
+
+        assert_eq!(output.stdout.trim_end(), "error: bad");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_running_command_can_be_killed() {
@@ -593,6 +721,52 @@ mod tests {
         command.kill();
 
         assert!(!wait_for_end(&Arc::new(command)).success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn killing_a_command_also_ends_what_it_started() {
+        let dir = std::env::temp_dir().join(format!("rsup-process-tree-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid");
+        // The shell starts a long-running grandchild and keeps its pid, then waits on it.
+        let script = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
+        let command = Arc::new(start(&Invocation::new("sh", &["-c", &script])).unwrap());
+
+        let mut pid = String::new();
+        for _ in 0..500 {
+            if let Ok(read) = std::fs::read_to_string(&pid_file)
+                && !read.trim().is_empty()
+            {
+                pid = read.trim().to_string();
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!pid.is_empty(), "the grandchild never wrote its pid");
+
+        command.kill();
+        wait_for_end(&command);
+
+        let alive = || {
+            Command::new("kill")
+                .args(["-0", &pid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        };
+        for _ in 0..200 {
+            if !alive() {
+                std::fs::remove_dir_all(dir).unwrap();
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = Command::new("kill").args(["-9", &pid]).status();
+        std::fs::remove_dir_all(dir).unwrap();
+        panic!("the grandchild {pid} outlived the command that started it");
     }
 
     #[cfg(unix)]

@@ -17,6 +17,12 @@ pub fn crates_json(cargo_home: &Path) -> PathBuf {
     cargo_home.join(".crates2.json")
 }
 
+/// Where cargo before `.crates2.json` kept its record of installed crates. It is read when the
+/// newer file is not there, as cargo itself does.
+pub fn crates_toml(cargo_home: &Path) -> PathBuf {
+    cargo_home.join(".crates.toml")
+}
+
 /// One crate in cargo's record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstalledCrate {
@@ -42,6 +48,28 @@ pub struct InstallOptions {
 }
 
 impl InstalledCrate {
+    /// A name for this entry that tells two installs of the same crate apart: the install record
+    /// can hold several entries of one crate name, at different versions or from different
+    /// sources.
+    pub fn id(&self) -> String {
+        format!("{}@{} {}", self.name, self.version, self.source.id())
+    }
+
+    /// Whether this is the same install as `other`: one crate name, at one version, from one
+    /// source.
+    pub fn same_install(&self, other: &Self) -> bool {
+        self.name == other.name && self.version == other.version && self.source == other.source
+    }
+
+    /// Whether `chosen` picks this install: by its whole identity, or by its name when `alone`
+    /// says no other entry carries that name.
+    pub fn picked(&self, chosen: &[String], alone: bool) -> bool {
+        let id = self.id();
+        chosen
+            .iter()
+            .any(|name| *name == id || (alone && *name == self.name))
+    }
+
     /// Whether `query` occurs in the crate's name or in any of its executables, ignoring case.
     /// An empty query matches everything.
     pub fn matches(&self, query: &str) -> bool {
@@ -89,6 +117,16 @@ impl CrateSource {
         }
     }
 
+    /// The source as one string, for telling apart entries of the install record.
+    pub fn id(&self) -> String {
+        match self {
+            Self::Registry(url) => format!("registry+{url}"),
+            Self::Git(url) => format!("git+{url}"),
+            Self::Path(path) => format!("path+{}", path.display()),
+            Self::Other(raw) => raw.clone(),
+        }
+    }
+
     /// Where the crate came from beyond its kind: a mirror's URL, a repository, or a local
     /// directory. The crates.io index goes without saying, so there it is `None`.
     pub fn location(&self) -> Option<String> {
@@ -108,21 +146,80 @@ fn is_crates_io(url: &str) -> bool {
     };
     match url.host_str() {
         Some("index.crates.io") => true,
-        Some("github.com") => url.path().starts_with("/rust-lang/crates.io-index"),
+        Some("github.com") => {
+            matches!(
+                url.path(),
+                "/rust-lang/crates.io-index" | "/rust-lang/crates.io-index.git"
+            ) || url.path().starts_with("/rust-lang/crates.io-index/")
+        }
         _ => false,
     }
 }
 
-/// Reads the install record, sorted by crate name.
+/// Reads the install record, sorted by crate name, then version and source.
 ///
 /// A missing file means nothing was ever installed, not an error.
 pub fn load(cargo_home: &Path) -> io::Result<Vec<InstalledCrate>> {
     let json = match fs::read_to_string(crates_json(cargo_home)) {
         Ok(json) => json,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return load_legacy(cargo_home);
+        }
         Err(error) => return Err(error),
     };
     parse(&json)
+}
+
+/// Reads the record cargo kept in `.crates.toml` before `.crates2.json` took over; empty when
+/// there is none either.
+fn load_legacy(cargo_home: &Path) -> io::Result<Vec<InstalledCrate>> {
+    match fs::read_to_string(crates_toml(cargo_home)) {
+        Ok(text) => parse_legacy(&text),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Parses the older record, a `[v1]` table from `<name> <version> (<source>)` to the executables
+/// it installed. It says nothing of the options an install was given, so they stay at their
+/// defaults.
+fn parse_legacy(text: &str) -> io::Result<Vec<InstalledCrate>> {
+    let root: toml::Value =
+        toml::from_str(text).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let installs = root
+        .get("v1")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing `v1` table"))?;
+
+    let mut crates = BTreeMap::new();
+    for (key, bins) in installs {
+        let Some((name, version, source)) = parse_key(key) else {
+            continue;
+        };
+        let source = source
+            .as_deref()
+            .map_or_else(|| CrateSource::Other(String::new()), parse_source);
+        crates.insert(
+            (name.clone(), version.clone(), source.id()),
+            InstalledCrate {
+                name,
+                version,
+                bins: bins
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(toml::Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                source,
+                options: InstallOptions::default(),
+            },
+        );
+    }
+    Ok(crates.into_values().collect())
 }
 
 /// The command that removes a crate cargo installed globally.
@@ -134,7 +231,7 @@ pub fn uninstall(cargo: &Path, cargo_home: &Path, name: &str) -> Invocation {
     Invocation::new(cargo, &["uninstall", name]).in_directory(cargo_home)
 }
 
-/// Parses the install record, sorted by crate name.
+/// Parses the install record, sorted by crate name, then version and source.
 pub fn parse(json: &str) -> io::Result<Vec<InstalledCrate>> {
     let root: Value = serde_json::from_str(json)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -143,6 +240,8 @@ pub fn parse(json: &str) -> io::Result<Vec<InstalledCrate>> {
         .and_then(Value::as_object)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing `installs` object"))?;
 
+    // Keyed by the whole install entry, not by the crate name: two installs of one crate name
+    // can differ in version or in source, and both are shown and updated on their own.
     let mut crates = BTreeMap::new();
     for (key, install) in installs {
         let Some((name, version, source)) = parse_key(key) else {
@@ -168,15 +267,16 @@ pub fn parse(json: &str) -> io::Result<Vec<InstalledCrate>> {
             profile: text("profile"),
             target: text("target"),
         };
+        let source = source
+            .as_deref()
+            .map_or_else(|| CrateSource::Other(String::new()), parse_source);
         crates.insert(
-            name.clone(),
+            (name.clone(), version.clone(), source.id()),
             InstalledCrate {
                 name,
                 version,
                 bins: strings(install.get("bins")),
-                source: source
-                    .as_deref()
-                    .map_or_else(|| CrateSource::Other(String::new()), parse_source),
+                source,
                 options,
             },
         );
@@ -322,6 +422,11 @@ mod tests {
         assert!(!CrateSource::Other(String::new()).is_crates_io());
         assert!(
             !CrateSource::Git("https://github.com/rust-lang/crates.io-index".into()).is_crates_io()
+        );
+        // Only the repository itself, not one whose name merely starts the same.
+        assert!(
+            !CrateSource::Registry("https://github.com/rust-lang/crates.io-index-extra".into())
+                .is_crates_io()
         );
     }
 
@@ -511,6 +616,83 @@ mod tests {
         assert_eq!(
             crates_json(Path::new("/srv/cargo")),
             PathBuf::from("/srv/cargo/.crates2.json")
+        );
+    }
+
+    #[test]
+    fn a_record_from_before_the_json_one_is_read_when_the_json_one_is_not_there() {
+        let cargo_home =
+            std::env::temp_dir().join(format!("rsup-crates-legacy-{}", std::process::id()));
+        _ = fs::remove_dir_all(&cargo_home);
+        fs::create_dir_all(&cargo_home).unwrap();
+        fs::write(
+            crates_toml(&cargo_home),
+            "[v1]\n\"ripgrep 14.1.0 (registry+https://github.com/rust-lang/crates.io-index)\" = [\"rg\"]\n\"tool 0.2.0 (sparse+https://index.crates.io/)\" = [\"tool\", \"tool-helper\"]\n",
+        )
+        .unwrap();
+
+        let crates = load(&cargo_home).unwrap();
+        assert_eq!(
+            crates,
+            vec![
+                crate_(
+                    "ripgrep",
+                    "14.1.0",
+                    &["rg"],
+                    CrateSource::Registry("https://github.com/rust-lang/crates.io-index".into())
+                ),
+                crate_(
+                    "tool",
+                    "0.2.0",
+                    &["tool", "tool-helper"],
+                    CrateSource::Registry("https://index.crates.io/".into())
+                ),
+            ],
+            "the older record is read with the options an install was given left at their defaults"
+        );
+
+        // Once cargo writes the newer record, that is the one read.
+        fs::write(
+            crates_json(&cargo_home),
+            r#"{"installs": {"just 1.59.0 (sparse+https://index.crates.io/)": {"bins": ["just"]}}}"#,
+        )
+        .unwrap();
+        let crates = load(&cargo_home).unwrap();
+        assert_eq!(crates.len(), 1);
+        assert_eq!(crates[0].name, "just");
+
+        fs::remove_dir_all(&cargo_home).unwrap();
+    }
+
+    #[test]
+    fn the_older_record_lives_in_the_cargo_home_too() {
+        assert_eq!(
+            crates_toml(Path::new("/srv/cargo")),
+            PathBuf::from("/srv/cargo/.crates.toml")
+        );
+    }
+
+    #[test]
+    fn two_installs_of_one_crate_name_are_both_kept_and_told_apart() {
+        let crates = parse(
+            r#"{"installs": {
+                "tool 2.0.0 (sparse+https://index.crates.io/)": {"bins": ["tool"]},
+                "tool 1.0.0 (git+https://github.com/example/tool?branch=main#abc)": {"bins": ["tool"]}
+            }}"#,
+        )
+        .unwrap();
+
+        assert_eq!(crates.len(), 2);
+        assert_eq!(crates[0].version, "1.0.0");
+        assert_eq!(crates[1].version, "2.0.0");
+        assert_ne!(crates[0].id(), crates[1].id());
+        assert_eq!(
+            crates[0].id(),
+            "tool@1.0.0 git+https://github.com/example/tool?branch=main"
+        );
+        assert_eq!(
+            crates[1].id(),
+            "tool@2.0.0 registry+https://index.crates.io/"
         );
     }
 }

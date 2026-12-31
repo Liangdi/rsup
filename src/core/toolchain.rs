@@ -4,6 +4,7 @@ use std::{
     collections::BTreeMap,
     io,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use super::{
@@ -11,6 +12,11 @@ use super::{
     process::{self, Invocation},
 };
 use crate::tr;
+
+/// How long `rustup check` may take: it asks the servers about every installed toolchain, and a
+/// network that does not answer would otherwise hold the job for as long as it goes on not
+/// answering.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The rustup executable every query goes through.
 #[derive(Debug, Clone)]
@@ -130,7 +136,7 @@ impl Rustup {
 
     /// Says which installed toolchains have a newer version, without changing any.
     pub fn check(&self) -> Invocation {
-        self.command(&["check"])
+        self.command(&["check"]).within(CHECK_TIMEOUT)
     }
 
     /// Installs the toolchain called `name`, or says why that is not a name to hand to rustup.
@@ -535,7 +541,7 @@ mod tests {
             command(&["toolchain", "update", "stable"])
         );
         assert_eq!(rustup.update_all(), command(&["toolchain", "update"]));
-        assert_eq!(rustup.check(), command(&["check"]));
+        assert_eq!(rustup.check(), command(&["check"]).within(CHECK_TIMEOUT));
         assert_eq!(
             rustup.install(" 1.85.0 ").unwrap(),
             command(&["toolchain", "install", "1.85.0"])

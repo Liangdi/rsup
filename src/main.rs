@@ -3,46 +3,16 @@ mod core;
 mod i18n;
 mod ui;
 
-// The icons the UI asks for that the component bundle does not carry, `X` and `Eraser` among
-// them: an icon served by nothing is drawn as nothing at all, with no sign that it is missing.
-gpui_kit::assets::icon_assets!(PageIcons, [Eraser, KeyRound, ListTree, Package, Trash, X]);
-
-/// The icons of the pages: those few, then the component's own.
-struct AppAssets;
-
-impl gpui_kit::AssetSource for AppAssets {
-    fn load(&self, path: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
-        if let Some(bytes) = PageIcons.load(path)? {
-            return Ok(Some(bytes));
-        }
-        gpui_kit::assets::Assets.load(path)
-    }
-
-    fn list(&self, path: &str) -> gpui_kit::Result<Vec<gpui_kit::SharedString>> {
-        let mut paths = gpui_kit::assets::Assets.list(path)?;
-        paths.extend(PageIcons.list(path)?);
-        paths.sort();
-        paths.dedup();
-        Ok(paths)
-    }
-}
-
 fn main() -> std::process::ExitCode {
     // The language the interface speaks, before anything is drawn in it.
     i18n::init();
-    // `args()` panics on a non-UTF-8 argument; a path on Unix need not be UTF-8.
-    let args: Vec<String> = std::env::args_os()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    match cli::parse(&args[1..]) {
+    // `args()` panics on a non-UTF-8 argument; a path on Unix need not be UTF-8, so the
+    // arguments stay as the operating system gave them until the parser has looked at them.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    match cli::parse(&args) {
         Ok(Some(command)) => cli::run(command),
         Ok(None) => {
-            gpui_kit::application().with_assets(AppAssets).run(|cx| {
-                gpui_kit::init(cx);
-                #[cfg(target_os = "macos")]
-                show_dock_icon();
-                ui::open(cx);
-            });
+            ui::launch(None);
             std::process::ExitCode::SUCCESS
         }
         Err(message) => {
@@ -52,29 +22,14 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-/// macOS takes an app's icon from its bundle, so an executable run on its own has none.
-#[cfg(target_os = "macos")]
-fn show_dock_icon() {
-    use objc2::{AnyThread, MainThreadMarker};
-    use objc2_app_kit::{NSApplication, NSImage};
-    use objc2_foundation::NSData;
-
-    let Some(mtm) = MainThreadMarker::new() else {
-        return;
-    };
-    let data = NSData::with_bytes(include_bytes!("../assets/icon.icns"));
-    if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
-        unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image)) };
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use gpui_kit::{
         AssetSource as _,
         assets::{Assets, IconName},
     };
+
+    use crate::ui::AppAssets;
 
     /// An icon the bundle does not carry is drawn as nothing at all, so the app brings its own.
     #[test]

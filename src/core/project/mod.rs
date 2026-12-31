@@ -111,6 +111,40 @@ pub struct Dependency {
     pub locked: Option<String>,
 }
 
+impl Dependency {
+    /// A name for this row that tells it from another row of the same crate: a workspace can ask
+    /// for one crate in several ways, and each way has a row of its own.
+    pub fn id(&self) -> String {
+        format!("{} {} {:?}", self.name, self.requirement, self.origin)
+    }
+
+    /// Whether `chosen` picks this row: by its whole identity, or by its name when `alone` says
+    /// no other row carries that name.
+    pub fn picked(&self, chosen: &[String], alone: bool) -> bool {
+        let id = self.id();
+        chosen
+            .iter()
+            .any(|name| *name == id || (alone && *name == self.name))
+    }
+}
+
+/// Which resolver cargo resolves the workspace's dependencies with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Resolver {
+    One,
+    Two,
+    Three,
+}
+
+impl Resolver {
+    /// Whether cargo keeps to the `rust-version` of the workspace's packages when it picks a
+    /// version. The third resolver does; the second, which the 2021 edition brings with it, does
+    /// not, however a release says what rustc it needs.
+    pub fn keeps_msrv(self) -> bool {
+        self >= Self::Three
+    }
+}
+
 /// An open project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Project {
@@ -129,6 +163,8 @@ pub struct Project {
     pub lock: Option<LockFile>,
     /// The oldest rustc the members say they build with, of those that say.
     pub msrv: Option<Version>,
+    /// Which resolver cargo uses for the workspace.
+    pub resolver: Resolver,
 }
 
 impl Project {
@@ -164,6 +200,7 @@ impl Project {
             package: package.map(|member| member.package.clone()),
             dependencies: merged(&members, lock.as_ref()),
             msrv: oldest_supported(&members),
+            resolver: resolver_of(&workspace.root, &members),
             root: root.to_path_buf(),
             workspace_root: workspace.root,
             members: members.into_iter().map(|member| member.package).collect(),
@@ -237,6 +274,43 @@ fn merged(members: &[metadata::Member], lock: Option<&LockFile>) -> Vec<Dependen
     dependencies
 }
 
+/// The resolver the workspace is under: the one its manifest writes down, in `[workspace]` or in
+/// `[package]`, and otherwise the one the edition of its packages brings: the 2024 edition the
+/// third, the 2021 one the second. The third is the one that keeps to the packages' `rust-version`.
+fn resolver_of(root: &Path, members: &[metadata::Member]) -> Resolver {
+    let written = std::fs::read_to_string(root.join("Cargo.toml"))
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+        .and_then(|doc| {
+            let workspace = doc
+                .get("workspace")
+                .and_then(|workspace| workspace.get("resolver"));
+            let package = doc
+                .get("package")
+                .and_then(|package| package.get("resolver"));
+            workspace
+                .or(package)
+                .and_then(toml::Value::as_str)
+                .map(str::to_string)
+        });
+    if let Some(written) = written {
+        return match written.as_str() {
+            "3" => Resolver::Three,
+            "2" => Resolver::Two,
+            _ => Resolver::One,
+        };
+    }
+    match members
+        .iter()
+        .map(|member| member.package.edition.as_str())
+        .max()
+    {
+        Some("2024") => Resolver::Three,
+        Some("2021") => Resolver::Two,
+        _ => Resolver::One,
+    }
+}
+
 /// The oldest rustc the members say they build with: the lowest of those that say. A member that
 /// says nothing is left out, so that one silent crate does not take the version of them all away.
 fn oldest_supported(members: &[metadata::Member]) -> Option<Version> {
@@ -302,38 +376,63 @@ pub struct ToolchainUse {
 /// rustup itself is not asked: asked about a toolchain that is not installed, it starts
 /// downloading it.
 pub fn toolchain_of(root: &Path, snapshot: &Snapshot) -> ToolchainUse {
+    let chosen = std::env::var("RUSTUP_TOOLCHAIN")
+        .ok()
+        .filter(|name| !name.is_empty());
+    toolchain_of_with(root, snapshot, chosen.as_deref())
+}
+
+/// The same, with `RUSTUP_TOOLCHAIN` given as `env`: rustup lets it stand before both an
+/// override of the directory and a toolchain file.
+fn toolchain_of_with(root: &Path, snapshot: &Snapshot, env: Option<&str>) -> ToolchainUse {
     let toolchains = snapshot.toolchains.as_ref().ok();
     let by_name = |name: &str| toolchains.and_then(|toolchains| toolchains.get(name));
+    // A channel goes without the host in its name, where rustup adds it.
+    let by_channel = |channel: &str| {
+        snapshot
+            .host_triple
+            .as_deref()
+            .and_then(|host| by_name(&format!("{channel}-{host}")))
+            .or_else(|| by_name(channel))
+    };
     let (mut name, mut chosen_by) = (None, None);
-    let mut toolchain = match pinned_channel(root) {
-        Some((channel, file)) => {
-            // A channel goes without the host in its name, where rustup adds it.
-            let toolchain = snapshot
-                .host_triple
-                .as_deref()
-                .and_then(|host| by_name(&format!("{channel}-{host}")))
-                .or_else(|| by_name(&channel));
-            name = Some(channel);
-            chosen_by = Some(file);
-            toolchain
+    let mut toolchain = match env {
+        Some(channel) => {
+            name = Some(channel.to_string());
+            by_channel(channel)
         }
-        None => toolchains.and_then(|toolchains| {
-            toolchains
-                .toolchains
-                .iter()
-                .filter_map(|toolchain| {
-                    let nearest = toolchain
-                        .overrides
-                        .iter()
-                        .filter(|dir| root.starts_with(dir))
-                        .map(|dir| dir.as_os_str().len())
-                        .max()?;
-                    Some((nearest, toolchain))
-                })
-                // The override of the directory nearest the project is the one that counts.
-                .max_by_key(|(nearest, _)| *nearest)
-                .map(|(_, toolchain)| toolchain)
-        }),
+        None => match pinned_channel(root) {
+            Some((channel, file)) => {
+                let toolchain = by_channel(&channel);
+                name = Some(channel);
+                chosen_by = Some(file);
+                toolchain
+            }
+            None => toolchains.and_then(|toolchains| {
+                // rustup records the directories of its overrides as real paths, so a project
+                // reached through a symlink (or `/tmp` on macOS) has to be resolved first, or a
+                // prefix that does cover it is not seen to.
+                let real = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+                toolchains
+                    .toolchains
+                    .iter()
+                    .filter_map(|toolchain| {
+                        let nearest = toolchain
+                            .overrides
+                            .iter()
+                            .filter_map(|dir| {
+                                let dir =
+                                    std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+                                real.starts_with(&dir).then_some(dir.as_os_str().len())
+                            })
+                            .max()?;
+                        Some((nearest, toolchain))
+                    })
+                    // The override of the directory nearest the project is the one that counts.
+                    .max_by_key(|(nearest, _)| *nearest)
+                    .map(|(_, toolchain)| toolchain)
+            }),
+        },
     };
     // Only a toolchain file naming one that is not installed leaves the project without the
     // toolchain it asks for; then the default one is taken.
@@ -511,13 +610,10 @@ pub fn failure(stderr: &str) -> String {
     }
 }
 
-/// The directory of the project to open as rsup starts: the one named on the command line, else
-/// the one rsup was started in; `None` when neither is in a Cargo project.
-pub fn at_start() -> Option<PathBuf> {
-    let start = std::env::args_os()
-        .nth(1)
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())?;
+/// The directory of the project to open as rsup starts: `directory` when one was named on the
+/// command line, else the one rsup was started in; `None` when neither is in a Cargo project.
+pub fn at_start(directory: Option<PathBuf>) -> Option<PathBuf> {
+    let start = directory.or_else(|| std::env::current_dir().ok())?;
     find(&start)
 }
 
@@ -563,6 +659,21 @@ mod tests {
         fs::create_dir_all(&within).unwrap();
         assert_eq!(find(&within), Some(project.clone()));
         assert_eq!(find(&home), None);
+
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_named_directory_is_where_the_project_is_looked_for() {
+        let home = scratch("at-start");
+        let project = home.join("app");
+        let within = project.join("src");
+        fs::create_dir_all(&within).unwrap();
+        fs::write(project.join("Cargo.toml"), "").unwrap();
+
+        assert_eq!(at_start(Some(within)), Some(project.clone()));
+        assert_eq!(at_start(Some(home.clone())), None);
+        assert_eq!(at_start(Some(home.join("missing"))), None);
 
         fs::remove_dir_all(home).unwrap();
     }
@@ -669,7 +780,7 @@ mod tests {
 
     /// What is made of a project in `dir` of `toolchains`.
     fn use_of(dir: &Path, toolchains: Vec<Toolchain>) -> ToolchainUse {
-        toolchain_of(dir, &snapshot(toolchains))
+        toolchain_of_with(dir, &snapshot(toolchains), None)
     }
 
     #[test]
@@ -757,6 +868,50 @@ mod tests {
         assert!(!none.installed);
         assert_eq!(none.cargo, None);
 
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_override_covers_a_project_reached_through_a_symlink() {
+        let home = scratch("override-symlink");
+        let real = home.join("real").join("ws");
+        fs::create_dir_all(&real).unwrap();
+        let link = home.join("link");
+        std::os::unix::fs::symlink(home.join("real"), &link).unwrap();
+        let mut toolchains = installed(&home);
+        toolchains[1] = with_cargo(&toolchains[1], &home, false);
+        toolchains[1].overrides = vec![home.join("real")];
+
+        // rustup keeps the real path of the override; the project is opened by the link.
+        let used = use_of(&link.join("ws"), toolchains.clone());
+
+        assert_eq!(used.name, "nightly-aarch64-apple-darwin");
+        assert_eq!(used.channel, "nightly");
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn the_toolchain_named_in_the_environment_stands_before_a_file_or_an_override() {
+        let home = scratch("toolchain-env");
+        let project = home.join("ws");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(
+            project.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"stable\"\n",
+        )
+        .unwrap();
+        let mut toolchains = installed(&home);
+        toolchains[0] = with_cargo(&toolchains[0], &home, true);
+        toolchains[1] = with_cargo(&toolchains[1], &home, true);
+        toolchains[1].overrides = vec![home.join("real")];
+
+        let used = toolchain_of_with(&project, &snapshot(toolchains.clone()), Some("nightly"));
+
+        assert_eq!(used.name, "nightly");
+        assert_eq!(used.channel, "nightly");
+        assert_eq!(used.chosen_by, None);
+        assert!(used.installed);
         fs::remove_dir_all(home).unwrap();
     }
 
@@ -985,6 +1140,55 @@ version = "0.1.0"
             .iter()
             .find(|dependency| dependency.name == name)
             .unwrap_or_else(|| panic!("{name} is a dependency"))
+    }
+
+    #[test]
+    fn the_resolver_is_read_from_the_workspace_and_otherwise_follows_the_edition() {
+        let home = scratch("resolver");
+        let ws = home.join("ws");
+        let metadata = |edition: &str| {
+            format!(
+                r#"{{"workspace_root": "$WS", "workspace_default_members": [],
+                   "packages": [{{"id": "app", "name": "app", "version": "0.1.0", "edition": "{edition}",
+                     "manifest_path": "$WS/Cargo.toml", "dependencies": []}}]}}"#
+            )
+            .replace("$WS", &ws.display().to_string())
+        };
+
+        // Without a manifest to say otherwise, the 2024 edition brings the third resolver.
+        let project = workspace_at(&home, &metadata("2024"), LOCK);
+        assert_eq!(project.resolver, Resolver::Three);
+        assert!(project.resolver.keeps_msrv());
+        assert_eq!(
+            Project::read(&ws, &metadata("2021")).unwrap().resolver,
+            Resolver::Two
+        );
+        assert!(
+            !Resolver::Two.keeps_msrv(),
+            "the 2021 edition's resolver passes an older rustc by"
+        );
+
+        // What the manifest writes down wins over the edition, whichever table it is in.
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = []\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Project::read(&ws, &metadata("2024")).unwrap().resolver,
+            Resolver::Two
+        );
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nresolver = \"3\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Project::read(&ws, &metadata("2021")).unwrap().resolver,
+            Resolver::Three
+        );
+
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
